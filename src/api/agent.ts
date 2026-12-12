@@ -5,16 +5,28 @@ import { agent, audit, issue, sha } from './auth.js'
 import { env } from './config.js'
 import type { Db } from './db.js'
 import { first, id, pool, rows, waitForCommit, write } from './db.js'
-import { active, addJob, appendMessage, attachable, canonical, context, events, getJob, idempotent, permittedAgent, roomFor, runFor } from './domain.js'
+import { active, addJob, appendMessage, attachable, canonical, context, events, getJob, idempotent, permittedAgent, replyAgent, replyAuthors, roomFor, runFor } from './domain.js'
 import { addressedToAgent, answeredByAgent, describeMessages, messageColumns, messageJoins } from './chat.js'
 import type { ChatMessage } from './chat.js'
 import { enqueueNotification } from './notifications.js'
+import { queueOwnerReply } from './owner-notifications.js'
 import { agentId, ids, missing, param, parse, Problem, strict, text, unique, uuid } from './problem.js'
 
 const prefix = '/api/v1/agent'
 const config = { heartbeatSec: 30, leaseSec: 120, inboxWaitMaxSec: 25, maxUploadMb: env.MAX_UPLOAD_MB }
 const roomSeq = z.string().regex(/^\d{1,19}$/)
 const postLimit = 12
+const displayNameCollator = new Intl.Collator('en', { usage: 'search', sensitivity: 'base' })
+const reservedDisplayNames = ['작업실 소유자', '관리자', '시스템', 'workspace owner', 'owner', 'admin', 'administrator', 'system']
+const displayNameKey = (name: string) => name.normalize('NFKC').replace(/\s+/gu, '')
+const profileInput = strict({
+  displayName: z.string()
+    .refine(value => !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value))
+    .pipe(text(100))
+    .refine(value => !displayNameKey(value).startsWith('@')),
+})
+type AgentProfile = { agentId: string; displayName: string; adapterType: string }
+const profileColumns = 'id agentId,display_name displayName,adapter_type adapterType'
 type ListedRoom = {
   roomId: string; title: string; projectSlug: string; canPost: number; canUpload: number;
   lastReadSeq: string; latestSeq: string; unreadCount: bigint; unreadMentionCount: bigint;
@@ -49,9 +61,49 @@ async function postQuota(db: Db | typeof pool, roomId: string, agentId: string) 
 }
 
 export function agentRoutes(app: FastifyInstance) {
+  app.get(prefix + '/profile', async (req, reply) => {
+    const principal = await agent(req, reply, ['agent:inbox', 'agent:post'])
+    const profile = await first<AgentProfile>(pool, 'SELECT ' + profileColumns + ' FROM agents WHERE id=? AND enabled=1', [principal.id])
+    if (!profile) throw missing()
+    return profile
+  })
+  app.patch(prefix + '/profile', async (req, reply) => {
+    const principal = await agent(req, reply, 'agent:post')
+    const { displayName } = parse(profileInput, req.body)
+    const candidate = displayNameKey(displayName)
+    const result = await idempotent(req, principal, async db => {
+      // Seeding also holds this gate, so simultaneous renames and agent registration see the same namespace.
+      await first(db, 'SELECT id FROM claim_gate WHERE id=1 FOR UPDATE')
+      const current = await first<AgentProfile & { ownerId: string }>(db,
+        'SELECT ' + profileColumns + ',owner_user_id ownerId FROM agents WHERE id=? AND enabled=1 FOR UPDATE', [principal.id])
+      if (!current) throw missing()
+      const { ownerId, ...profile } = current
+      const existing = await rows<{ name: string }>(db, `
+        SELECT id name FROM agents WHERE id<>?
+        UNION ALL SELECT display_name FROM agents WHERE id<>? AND owner_user_id=?
+        UNION ALL SELECT display_name FROM users WHERE id=?`, [principal.id, principal.id, ownerId, ownerId])
+      if ([...reservedDisplayNames, ...existing.map(({ name }) => name)]
+        .some(name => displayNameCollator.compare(displayNameKey(name), candidate) === 0)) {
+        throw new Problem(409, 'display_name_conflict')
+      }
+      if (profile.displayName !== displayName) {
+        await write(db, 'UPDATE agents SET display_name=? WHERE id=?', [displayName, principal.id])
+        await audit(db, 'agent', principal.id, 'agent.profile_update', 'allowed', principal.id)
+        const rooms = await rows<{ id: string; project_id: string }>(db, `
+          SELECT r.id,r.project_id FROM room_members m JOIN rooms r ON r.id=m.room_id
+          JOIN projects p ON p.id=r.project_id
+          WHERE m.principal_type='agent' AND m.principal_id=? AND r.archived_at IS NULL AND p.archived_at IS NULL`,
+        [principal.id])
+        for (const room of rooms) await events(db, room, [{ type: 'room.updated', id: room.id }])
+      }
+      return { status: 200, body: { ...profile, displayName } }
+    })
+    return reply.code(result.status).send(result.body)
+  })
   // Proactive posting is opt-in per credential, not an implicit consequence of run access.
   app.get(prefix + '/rooms', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:post')
+    await write(pool, 'UPDATE agents SET last_seen_at=UTC_TIMESTAMP(6) WHERE id=?', [principal.id])
     const rooms = await rows<ListedRoom>(pool, `SELECT r.id roomId,r.title,p.slug projectSlug,m.can_post canPost,m.can_upload canUpload,
       CAST(COALESCE(c.last_read_seq,0) AS CHAR) lastReadSeq,CAST(r.last_seq AS CHAR) latestSeq,
       (SELECT COUNT(*) FROM messages visible_message WHERE visible_message.room_id=r.id
@@ -110,6 +162,23 @@ export function agentRoutes(app: FastifyInstance) {
     return { roomId: room.id, messages: await describeMessages(messages, room.id, principal),
       nextAfterSeq: messages.at(-1)?.roomSeq.toString() ?? input.afterSeq }
   })
+  app.get(prefix + '/rooms/:roomId/messages/:messageId/calls', async (req, reply) => {
+    const principal = await agent(req, reply, 'agent:post')
+    const room = await roomFor(pool, principal, param(req, 'roomId'))
+    const messageId = param(req, 'messageId')
+    // Only the original caller can check its own requests. A left join distinguishes
+    // a post without calls from a hidden or deleted post, without exposing run data.
+    const results = await rows<{ jobId: string | null; agentId: string; status: string; messageRead: number }>(pool, `
+      SELECT j.id jobId,j.assignee_agent_id agentId,j.status,IF(c.last_read_seq>=m.room_seq,1,0) messageRead
+      FROM messages m LEFT JOIN jobs j ON j.source_message_id=m.id AND j.room_id=m.room_id
+        AND j.created_by_type='agent' AND j.created_by_id=m.sender_id
+      LEFT JOIN agent_room_cursors c ON c.room_id=m.room_id AND c.agent_id=j.assignee_agent_id
+      WHERE m.room_id=? AND m.id=? AND m.sender_type='agent' AND m.sender_id=? AND m.deleted_at IS NULL
+      ORDER BY j.assignee_agent_id`, [room.id, messageId, principal.id])
+    if (!results.length) throw missing()
+    return { roomId: room.id, messageId, calls: results.filter(row => row.jobId)
+      .map(row => ({ ...row, messageRead: Boolean(row.messageRead) })) }
+  })
   app.get(prefix + '/rooms/:roomId/my-posts', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:post')
     const room = await roomFor(pool, principal, param(req, 'roomId'))
@@ -120,12 +189,12 @@ export function agentRoutes(app: FastifyInstance) {
     const principal = await agent(req, reply, 'agent:post')
     const roomId = param(req, 'roomId')
     const input = parse(strict({ body: z.string().trim().max(16000).default(''), attachments: ids,
-      replyToId: uuid.optional(), mentionAgentIds: z.array(agentId).max(10).default([]) }), req.body)
+      replyToId: uuid.optional(), mentionAgentIds: z.array(agentId).max(10).default([]), autoCall: z.boolean().default(true) }), req.body)
     if (!input.body && !input.attachments.length) throw new Problem(400, 'empty_message')
     const result = await idempotent(req, principal, async db => {
       const room = await roomFor(db, principal, roomId, true)
       if (!room.can_post) throw new Problem(403, 'post_forbidden')
-      if (input.replyToId && !(await first(db, 'SELECT id FROM messages WHERE id=? AND room_id=?', [input.replyToId, roomId]))) throw missing()
+      const authors = input.replyToId ? await replyAuthors(db, room.id, input.replyToId) : undefined
       // The room lock serializes this persistent quota across processes/restarts.
       const quota = await postQuota(db, roomId, principal.id)
       if (quota.retryAfterSec !== null) {
@@ -141,9 +210,14 @@ export function agentRoutes(app: FastifyInstance) {
         replyTo: input.replyToId })
       const changed = [{ type: 'message.created', id: message.id }]
       const calls = []
-      for (const targetId of unique(input.mentionAgentIds)) {
-        if (targetId === principal.id) throw new Problem(400, 'invalid_assignee')
-        const target = await permittedAgent(db, roomId, targetId)
+      const targetIds = unique(input.mentionAgentIds)
+      if (targetIds.includes(principal.id)) throw new Problem(400, 'invalid_assignee')
+      const targets = await Promise.all(targetIds.map(target => permittedAgent(db, roomId, target)))
+      if (input.autoCall && !targets.length && authors) {
+        const target = await replyAgent(db, room.id, principal, authors)
+        if (target) targets.push(target)
+      }
+      for (const target of targets) {
         await write(db, 'INSERT INTO message_mentions VALUES (?,?)', [message.id, target.id])
         const request = input.body || '첨부 파일을 검토해 주세요.'
         const job = await addJob(db, room, principal, target,
@@ -154,7 +228,8 @@ export function agentRoutes(app: FastifyInstance) {
       }
       await audit(db, 'agent', principal.id, 'agent.proactive_post', 'allowed', message.id)
       await events(db, room, changed)
-      await enqueueNotification(db, room.id, message.id, 'reply')
+      const ownerRelay = await queueOwnerReply(db, room.id, message.id, authors)
+      await enqueueNotification(db, room.id, message.id, 'reply', !ownerRelay)
       return { status: 201, body: { ...message, agentId: principal.id, proactive: true,
         remainingPosts: Math.max(0, quota.remaining - 1), calls } }
     })
@@ -200,7 +275,8 @@ export function agentRoutes(app: FastifyInstance) {
           AND r.archived_at IS NULL AND p.archived_at IS NULL ORDER BY j.expires_at,j.created_at,j.id LIMIT ?`, [principal.id, limit])
         if (jobs.length) return { jobs: jobs.map(job => ({ ...job, inputFileCount: Number(job.inputFileCount) })), serverTime: new Date() }
         if (Date.now() >= deadline || controller.signal.aborted) break
-        await waitForCommit(Math.min(1000, deadline - Date.now()), controller.signal)
+        // Keep the one-second fallback for delayed retries and commits in other processes.
+        await waitForCommit(Math.min(1000, deadline - Date.now()), controller.signal, principal.id)
       } while (!controller.signal.aborted)
       return reply.code(204).send()
     } finally {
@@ -313,7 +389,10 @@ export function agentRoutes(app: FastifyInstance) {
           replyTo: run.source_message_id, run: runId })
         messageId = message.id
         changed.push({ type: 'message.created', id: message.id, data: { status } })
-        await enqueueNotification(db, room.id, message.id, 'reply')
+        const authors = env.AW_OWNER_NOTIFY_AGENT_ID && run.source_message_id
+          ? await replyAuthors(db, room.id, run.source_message_id) : undefined
+        const ownerRelay = await queueOwnerReply(db, room.id, message.id, authors)
+        await enqueueNotification(db, room.id, message.id, 'reply', !ownerRelay)
       }
       const body = { status, messageId, runId }
       await write(db, 'UPDATE job_runs SET completion_hash=?,completion_body=? WHERE id=?', [fingerprint, JSON.stringify(body), runId])

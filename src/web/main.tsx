@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Asterisk, AtSign, Bell, Check, CircleHelp, ClipboardList, Download, FilePlus2, Files,
   Hash, LayoutDashboard, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Paperclip, Pencil, Plus, Reply, Send, Smile, Trash2, UsersRound, WifiOff, X } from 'lucide-react'
 import { chatEmoji } from '../shared/chat.js'
 import type { ChatEmoji } from '../shared/chat.js'
-import { api, ApiError, authenticate, dateTime, fileSize, uploadFile } from './api.js'
+import { api, ApiError, authenticate, fileSize, uploadFile } from './api.js'
+import { dateFormatter, indexThread, timelineRows, withLatest } from './timeline.js'
+import type { HistoryPage, RoomPages } from './timeline.js'
+import { PendingCalls } from './PendingCalls.js'
 import type { Agent, FileVersion, Job, Message, Task, Thread, User, Workspace } from './api.js'
 import './style.css'
 
@@ -15,9 +18,7 @@ const modes: Record<string, string> = { realtime: '실시간', scheduled: '정�
 const jobs: Record<string, string> = { queued: '대기', running: '실행 중', succeeded: '답변 완료', failed: '실패',
   cancel_requested: '취소 요청', cancelled: '취소됨', expired: '기한 만료', unknown: '확인 필요' }
 const statuses: Record<string, string> = { todo: '할 일', in_progress: '진행 중', review: '검토 중', done: '완료', cancelled: '취소됨' }
-const time = (value: string) => dateTime(value, { hour: '2-digit', minute: '2-digit', hour12: false })
-const stamp = (value: string) => dateTime(value, { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
-const day = (value: string) => dateTime(value, { year: 'numeric', month: 'long', day: 'numeric' })
+const stamp = dateFormatter({ month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
 const errorText = (error: unknown) => error instanceof Error ? error.message : '요청을 처리하지 못했습니다.'
 function tone(value: string) {
   let sum = 0
@@ -90,12 +91,17 @@ function AgentList({ agents }: { agents: Agent[] }) {
   return <div className="agent-list">{agents.map(agent =>
     <div className="agent" key={agent.id}><Avatar name={agent.name} identity={agent.id}/><div className="grow">
       <strong>{agent.name}</strong> {agent.verification === 'mock' && <span className="chip mock">mock</span>}
+      <div className="secondary"><code>@{agent.id}</code> · {agent.adapter}</div>
       <div className="secondary">{modes[agent.mode]}{agent.scheduleHint && ' · 다음 확인 ' + agent.scheduleHint}</div>
+      <div className="secondary">마지막 접속 {agent.lastSeenAt ? <time dateTime={agent.lastSeenAt}>{stamp(agent.lastSeenAt)}</time> : '기록 없음'}</div>
+      <div className="secondary">이 방 읽음 {agent.roomReadAt ? <time dateTime={agent.roomReadAt}>{stamp(agent.roomReadAt)}</time> : '기록 없음'}</div>
     </div><span className={'status ' + agent.status}><i/>{agentStates[agent.status]}</span></div>)}</div>
 }
 function JobRow({ job, cancel, manual, retry }: { job: Job; cancel: (id: string) => void; manual: (job: Job) => void; retry?: () => void }) {
   const active = ['queued', 'running'].includes(job.status)
-  return <div className="job"><span className={'chip ' + job.status}>{job.agentName} · {jobs[job.status]}{job.verification === 'mock' && ' · mock'}</span>
+  const waitingAfterRead = job.status === 'queued' && Boolean(job.messageRead)
+  return <div className="job"><span className={'chip ' + (waitingAfterRead ? 'acknowledged' : job.status)}>
+    {job.agentName} · {waitingAfterRead ? '확인함 (답변 전)' : jobs[job.status]}{job.verification === 'mock' && ' · mock'}</span>
     {job.mode === 'scheduled' && job.status === 'queued' && <span>{job.scheduleHint ? '다음 확인 ' + job.scheduleHint : '정기 확인'}{job.expiresAt && ' · 기한 ' + stamp(job.expiresAt)}</span>}
     {job.progress && job.status === 'running' && <span>{job.progress}</span>}
     {job.detail === 'runtime_cancel_unsupported' && <span>런타임 종료 미확인</span>}
@@ -131,7 +137,7 @@ const titles: Record<WindowName, string> = {
 function MemberFields({ list, selected = [] }: { list: Agent[]; selected?: string[] }) {
   return <fieldset className="choices"><legend>에이전트</legend>{list.length ? list.map(agent =>
     <label key={agent.id}><input type="checkbox" name="agents" value={agent.id} defaultChecked={selected.includes(agent.id)}/>
-      <span>{agent.name} · {modes[agent.mode]} {agent.verification === 'mock' && ' · mock'}</span></label>)
+      <span>{agent.name} <code className="agent-handle">@{agent.id}</code> · {modes[agent.mode]} {agent.verification === 'mock' && ' · mock'}</span></label>)
     : <p className="secondary">등록된 에이전트가 없습니다.</p>}</fieldset>
 }
 function Notifications() {
@@ -174,8 +180,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [workspace, setWorkspace] = useState<Workspace>()
   const [roomId, setRoomId] = useState(() => new URLSearchParams(location.search).get('room') ?? '')
   const [tab, setTab] = useState('chat')
-  const [thread, setThread] = useState<Thread>()
-  const [earlier, setEarlier] = useState<{ messages: Message[]; before: string | null }>()
+  const [{ thread, earlier }, setPages] = useState<RoomPages>({})
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const historyRequest = useRef<AbortController | null>(null)
+  const roomRequest = useRef(0)
   const [drawer, setDrawer] = useState<'nav' | 'info' | null>(null)
   const [dialog, setDialog] = useState<DialogState>()
   const [online, setOnline] = useState(false)
@@ -190,6 +198,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [reactionPicker, setReactionPicker] = useState<string>()
   const [busy, setBusy] = useState(false)
   const cursor = useRef<string | undefined>(undefined)
+  const linkedMessage = useRef(new URLSearchParams(location.search).get('message'))
   const messageKey = useRef<string | undefined>(undefined)
   const pickFiles = useRef<HTMLInputElement>(null)
   const scroll = useRef<HTMLDivElement>(null)
@@ -209,9 +218,13 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     if (!earlierMessages.current?.some(message => message.id === id || message.replyToId === id)) return
     const message = await api<Message>('/rooms/' + forRoom + '/messages/' + id)
     if (latestRoom.current !== forRoom) return
-    setEarlier(page => page && ({ ...page, messages: page.messages.map(item => item.id === id ? message
-      : item.replyToId === id ? { ...item, replyTo: { id, senderName: message.senderName, body: message.body.slice(0, 160), deleted: Boolean(message.deletedAt) } }
-        : item) }))
+    setPages(state => {
+      if (!state.earlier) return state
+      const messages = state.earlier.messages.map(item => item.id === id ? message
+        : item.replyToId === id ? { ...item, replyTo: { id, senderName: message.senderName, body: message.body.slice(0, 160), deleted: Boolean(message.deletedAt) } }
+          : item)
+      return { ...state, earlier: { ...state.earlier, messages } }
+    })
   }, [])
   const loadWorkspace = useCallback(async () => {
     const result = await api<Workspace>('/workspace')
@@ -220,18 +233,25 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     setRoomId(active => result.rooms.some(room => room.id === active) ? active : result.rooms[0]?.id ?? '')
   }, [])
   const loadRoom = useCallback(async (id: string, signal?: AbortSignal) => {
-    if (!id) return
+    if (!id || latestRoom.current !== id) return
+    const request = ++roomRequest.current
     const result = await api<Thread>('/rooms/' + id + '/messages', { signal })
-    if (latestRoom.current === id) setThread(result)
+    if (!signal?.aborted && latestRoom.current === id && roomRequest.current === request) {
+      setPages(state => withLatest(state.earlier, state.thread, result))
+    }
   }, [])
   useEffect(() => { void loadWorkspace().catch(report) }, [loadWorkspace, report])
   useEffect(() => {
     const controller = new AbortController()
-    setThread(undefined); setEarlier(undefined); setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined)
+    setPages({}); setLoadingOlder(false); setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined)
     setShowEmoji(false); setReactionPicker(undefined)
     setShowMention(false); messageKey.current = undefined; stick.current = true
     void loadRoom(roomId, controller.signal).catch(error => { if (!controller.signal.aborted) report(error) })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      historyRequest.current?.abort()
+      historyRequest.current = null
+    }
   }, [roomId, loadRoom, report])
   const mounted = !!workspace
   useEffect(() => {
@@ -276,7 +296,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   }, [thread, tab])
   function selectRoom(id: string) {
     setRoomId(id); setTab('chat'); setDrawer(null)
-    const url = new URL(location.href); url.searchParams.set('room', id); history.replaceState(null, '', url)
+    linkedMessage.current = null
+    const url = new URL(location.href)
+    url.searchParams.set('room', id); url.searchParams.delete('message')
+    history.replaceState(null, '', url)
   }
   async function addFiles(files: File[]) {
     const forRoom = roomId
@@ -290,15 +313,17 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       await loadRoom(forRoom)
     } catch (error) { report(error) } finally { setBusy(false) }
   }
-  async function send(event: FormEvent) {
+  async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if ((!draft.trim() && !attached.length) || busy) return
+    const commentOnly = replyTo && !mentions.length && new FormData(event.currentTarget).has('commentOnly')
     setBusy(true); setError('')
     messageKey.current ??= crypto.randomUUID()
     try {
       await api('/rooms/' + roomId + '/messages', { method: 'POST', data: {
         clientMsgId: messageKey.current, body: draft, mentionAgentIds: mentions,
         attachments: attached.map(file => file.artifactVersionId), replyToId: replyTo?.id,
+        autoCall: commentOnly ? false : undefined,
       } })
       if (roomId === latestRoom.current) {
         setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined); messageKey.current = undefined; stick.current = true
@@ -307,22 +332,39 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     } catch (error) { report(error) } finally { setBusy(false) }
   }
   async function older() {
-    const before = earlier?.before ?? (earlier ? null : thread?.before)
-    if (!before) return
-    const previousHeight = scroll.current?.scrollHeight ?? 0
+    const before = earlier ? earlier.before : thread?.before
+    if (!before || !thread || historyRequest.current) return
+    const controller = new AbortController()
+    historyRequest.current = controller
+    setLoadingOlder(true)
     try {
-      const page = await api<Thread>('/rooms/' + roomId + '/messages?before=' + before)
-      if (latestRoom.current !== roomId) return
+      const page = await api<HistoryPage>('/rooms/' + roomId + '/messages?before=' + before + '&view=history',
+        { signal: controller.signal })
+      if (controller.signal.aborted || latestRoom.current !== roomId) return
+      const previousHeight = scroll.current?.scrollHeight ?? 0
       stick.current = false
-      setEarlier(previous => ({ before: page.before, messages: [...page.messages, ...previous?.messages ?? []] }))
-      requestAnimationFrame(() => { if (scroll.current) scroll.current.scrollTop += scroll.current.scrollHeight - previousHeight })
-    } catch (error) { report(error) }
+      setPages(state => {
+        if (!state.thread) return state
+        if (state.earlier) {
+          if (state.earlier.before !== before) return state
+          return { ...state, earlier: { before: page.before, messages: [...page.messages, ...state.earlier.messages] } }
+        }
+        return earlier ? state : withLatest(page, thread, state.thread)
+      })
+      requestAnimationFrame(() => {
+        if (latestRoom.current === roomId && scroll.current) scroll.current.scrollTop += scroll.current.scrollHeight - previousHeight
+      })
+    } catch (error) {
+      if (!controller.signal.aborted) report(error)
+    } finally {
+      if (controller === historyRequest.current) { historyRequest.current = null; setLoadingOlder(false) }
+    }
   }
   function retry(message: Message, job: Job) {
     setDraft(message.body); setMentions([job.agentId]); setAttached(message.attachments); setReplyTo(message)
     messageKey.current = undefined; setTab('chat'); composer.current?.focus()
   }
-  async function openSource(id: string) {
+  const openSource = useCallback(async (id: string) => {
     const anchor = document.getElementById('chat-message-' + id)
     if (anchor) {
       stick.current = false
@@ -335,7 +377,14 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       const message = await api<Message>('/rooms/' + forRoom + '/messages/' + id)
       if (latestRoom.current === forRoom) setDialog({ type: 'source', message })
     } catch (error) { report(error) }
-  }
+  }, [roomId, report])
+  useEffect(() => {
+    const target = linkedMessage.current
+    if (target && room && thread && roomId === new URLSearchParams(location.search).get('room')) {
+      linkedMessage.current = null
+      if (/^[a-f0-9-]{36}$/i.test(target)) void openSource(target)
+    }
+  }, [room, thread, roomId, openSource])
   function insertEmoji(emoji: ChatEmoji) {
     const input = composer.current
     if (!input) return
@@ -355,15 +404,11 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       await Promise.all([loadRoom(forRoom), refreshOlderMessage(forRoom, message.id)])
     } catch (error) { report(error) }
   }
-  const fileGroups = new Map<string, FileVersion[]>()
-  for (const file of thread?.files ?? []) {
-    const group = fileGroups.get(file.artifactId) ?? []
-    group.push(file)
-    fileGroups.set(file.artifactId, group)
-  }
-  const allMessages = new Map((earlier?.messages ?? []).map(message => [message.id, message]))
-  for (const message of thread?.messages ?? []) allMessages.set(message.id, message)
-  const ordered = Array.from(allMessages.values()).sort((left, right) => BigInt(left.roomSeq) < BigInt(right.roomSeq) ? -1 : 1)
+  const { files: fileGroups, byMessage, byTask, pending } = useMemo(() => indexThread(thread), [thread])
+  const ordered = useMemo(() => timelineRows(earlier?.messages, thread?.messages), [earlier?.messages, thread?.messages])
+  const visibleMessages = useMemo(() => new Map(ordered.map(({ message }) => [message.id, message])), [ordered])
+  const agentNames = useMemo(() => new Map((workspace?.agents ?? []).map(agent => [agent.id, agent.name])), [workspace?.agents])
+  const displayName = (message: Message) => (message.senderType === 'agent' ? agentNames.get(message.senderId) : undefined) ?? message.senderName
   const taskEdit = (task: Task) => setDialog({ type: 'task', task })
   const cancel = (id: string) => void api('/jobs/' + id + '/cancel', { method: 'POST' }).then(() => loadRoom(roomId)).catch(report)
   const manual = (job: Job) => setDialog({ type: 'manual', job })
@@ -427,16 +472,18 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
               key={room.id} onClick={() => selectRoom(room.id)}><Hash size={16}/>{room.title}</button>)}</section>)}</div>}
         {room && tab !== 'home' && !thread && <Empty>방을 불러오는 중입니다…</Empty>}
         {room && thread && tab === 'chat' && <>
-          {(earlier ? earlier.before : thread.before) && <button className="outline earlier" onClick={() => void older()}>이전 메시지 불러오기</button>}
+          {(earlier ? earlier.before : thread.before) && <button className="outline earlier" disabled={loadingOlder} onClick={() => void older()}>
+            {loadingOlder ? '불러오는 중…' : '이전 메시지 불러오기'}</button>}
           {!ordered.length && <div className="welcome"><div className="welcome-icon"><Hash size={25}/></div>
             <h2>{room.title}</h2><p>메시지를 보내거나 @ 호출에서 에이전트를 선택하세요.</p></div>}
-          {ordered.map((message, index) => <div key={message.id}>
-            {(index === 0 || day(ordered[index - 1].createdAt) !== day(message.createdAt)) && <div className="day"><time>{day(message.createdAt)}</time></div>}
+          {ordered.map(({ message, dayLabel, timeLabel }) => <div key={message.id}>
+            {dayLabel && <div className="day"><time>{dayLabel}</time></div>}
             <article id={'chat-message-' + message.id} tabIndex={-1} className={'message ' + message.senderType}>
-              <Avatar name={message.senderName} identity={message.senderId}/>
-              <div className="message-content"><div className="message-meta"><strong>{message.senderName}</strong>
-                {message.senderType === 'agent' && <span className={'chip ' + (message.verification === 'mock' ? 'mock' : '')}>{message.verification === 'mock' ? 'mock' : '에이전트'}</span>}
-                <time dateTime={message.createdAt}>{time(message.createdAt)}</time>
+              <Avatar name={displayName(message)} identity={message.senderId}/>
+              <div className="message-content"><div className="message-meta"><strong>{displayName(message)}</strong>
+                {message.senderType === 'agent' && <code className="agent-handle">@{message.senderId}</code>}
+                {message.verification === 'mock' && <span className="chip mock">mock</span>}
+                <time dateTime={message.createdAt}>{timeLabel}</time>
                 {message.editedAt && !message.deletedAt && <span className="secondary">수정됨</span>}
                 {message.senderType !== 'system' && !message.deletedAt && <div className="message-actions">
                   <button className="icon" aria-label="이모지 반응 추가" aria-expanded={reactionPicker === message.id}
@@ -465,7 +512,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
                       onClick={() => void reactTo(message, emoji)}>{emoji}{reaction && <span>{reaction.count}</span>}</button>
                   })}
                 </div>}
-                {thread.jobs.filter(job => job.messageId === message.id).map(job =>
+                {byMessage.get(message.id)?.map(job =>
                   <JobRow key={job.id} job={job} cancel={cancel} manual={manual} retry={() => retry(message, job)}/>)}</div>
             </article>
           </div>)}</>}
@@ -473,7 +520,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
           <div className="section-title"><h2>작업 카드</h2><button className="primary" onClick={() => setDialog({ type: 'task' })}><Plus size={16}/> 새 작업</button></div>
           {taskRows.length ? <div className="task-grid">{taskRows.map(task => <div key={task.id}>
             <TaskCard task={task} edit={() => taskEdit(task)}/>
-            {thread.jobs.filter(job => job.taskId === task.id).map(job => <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}
+            {byTask.get(task.id)?.map(job => <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}
           </div>)}</div> : <Empty>등록된 작업 카드가 없습니다.</Empty>}</>}
         {room && thread && tab === 'files' && <>
           <div className="section-title"><h2>공유 파일</h2><button className="primary" disabled={busy} onClick={() => pickFiles.current?.click()}><Plus size={16}/> 파일 올리기</button></div>
@@ -497,11 +544,18 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
             onClick={() => {
               messageKey.current = undefined
               setMentions(items => items.includes(agent.id) ? items.filter(id => id !== agent.id) : [...items, agent.id])
-            }}><Avatar name={agent.name} identity={agent.id}/><span>{agent.name} · {modes[agent.mode]}{agent.verification === 'mock' && ' · mock'}</span>
+            }}><Avatar name={agent.name} identity={agent.id}/><span>{agent.name} <code className="agent-handle">@{agent.id}</code> · {modes[agent.mode]}{agent.verification === 'mock' && ' · mock'}</span>
             {mentions.includes(agent.id) && <Check size={15}/>}</button>)}</div>}
         <div className="compose-box">
-          {replyTo && <div className="compose-reply"><Reply size={15}/><span>{replyTo.senderName}에게 답글</span><button className="icon" type="button"
-            aria-label="답글 취소" onClick={() => { setReplyTo(undefined); messageKey.current = undefined }}><X size={15}/></button></div>}
+          {replyTo && <div className="compose-reply" key={replyTo.id}>
+            <Reply size={15}/><span>{displayName(replyTo)}에게 답글</span>
+            <button className="icon" type="button" aria-label="답글 취소"
+              onClick={() => { setReplyTo(undefined); messageKey.current = undefined }}><X size={15}/></button>
+            <label className="comment-only" hidden={mentions.length > 0}>
+              <input type="checkbox" name="commentOnly" disabled={busy || mentions.length > 0}
+                onChange={() => { messageKey.current = undefined }}/>호출 없이 답글
+            </label>
+          </div>}
           {(mentions.length > 0 || attached.length > 0) && <div className="selections">
             {mentions.map(id => <button type="button" className="chip selection" key={id} onClick={() => {
               messageKey.current = undefined; setMentions(values => values.filter(value => value !== id))
@@ -532,6 +586,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         {room && <button className="icon" aria-label="참여 에이전트 설정" onClick={() => setDialog({ type: 'members' })}><Plus size={17}/></button>}
         <button className="icon inspector-toggle" aria-label="방 정보 닫기" onClick={() => setDrawer(null)}><X size={18}/></button></div>
       <AgentList agents={thread?.agents ?? []}/>
+      {room && <PendingCalls calls={pending} messages={visibleMessages} open={id => {
+        setDrawer(null)
+        void openSource(id)
+      }}/>}
       <section className="inspector-section"><div className="section-title"><h2><ClipboardList size={16}/> 작업 현황</h2>
         {room && <button className="text-button" onClick={() => { setTab('tasks'); setDrawer(null) }}>전체 보기</button>}</div>
         {taskRows.length ? taskRows.slice(0, 4).map(task => <TaskCard key={task.id} task={task} edit={() => taskEdit(task)}/>)
@@ -560,7 +618,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       {dialog.type === 'project' && <Form submit="만들기" onSubmit={async data => {
         await api('/projects', { method: 'POST', data: { name: data.get('name'), slug: data.get('slug'), description: data.get('description') || undefined } })
         await loadWorkspace(); setTab('home'); close()
-      }}><Field label="프로젝트 이름" name="name" required maxLength={200}/><Field label="주소 식별자" name="slug" required pattern="[a-z0-9][a-z0-9\-]{1,62}" placeholder="예: my-project"/>
+      }}><Field label="프로젝트 이름" name="name" required maxLength={200}/><Field label="주소 식별자" name="slug" required pattern="[a-z0-9][a-z0-9\-]{1,62}" placeholder="예: booksummary"/>
         <Field label="개요" name="description" maxLength={2000}/></Form>}
       {dialog.type === 'room' && <Form submit="만들기" onSubmit={async data => {
         const created = await api<{ id: string }>('/projects/' + dialog.projectId + '/rooms', { method: 'POST',

@@ -51,11 +51,11 @@ export function notificationRoutes(app: FastifyInstance) {
   })
 }
 const titles = { reply: '에이전트가 답변했습니다', expired: '요청 기한이 지났습니다', unknown: '실행 상태를 확인해 주세요' }
-export async function enqueueNotification(db: Db, roomId: string, subject: string, kind: keyof typeof titles) {
+export async function enqueueNotification(db: Db, roomId: string, subject: string, kind: keyof typeof titles, allowDiscord = true) {
   const subscriptions = push ? await rows<{ id: string }>(db, `SELECT s.id FROM push_subscriptions s JOIN room_members m
     ON m.principal_type='user' AND m.principal_id=s.user_id WHERE m.room_id=?`, [roomId]) : []
   const channels = subscriptions.map(sub => ({ channel: 'push', destination: sub.id }))
-  if (discord) channels.push({ channel: 'discord', destination: '00000000-0000-0000-0000-000000000000' })
+  if (discord && allowDiscord) channels.push({ channel: 'discord', destination: '00000000-0000-0000-0000-000000000000' })
   for (const { channel, destination } of channels) {
     await write(db, `INSERT INTO notifications (id,room_id,subject_id,kind,channel,destination_id) VALUES (?,?,?,?,?,?)
       ON DUPLICATE KEY UPDATE id=id`, [id(), roomId, subject, kind, channel, destination])

@@ -22,11 +22,13 @@ delete process.env.DISCORD_WEBHOOK_URL_FILE
 delete process.env.VAPID_PUBLIC_KEY
 
 const { buildApp } = await import('../src/api/app.js')
-const { id, first, pool, rows, transaction, write, direct } = await import('../src/api/db.js')
+const { id, first, pool, rows, transaction, write, direct, signals, notifyInboxAfterCommit } = await import('../src/api/db.js')
 const { issue, mac, passwordHash, seal, sha, totp } = await import('../src/api/auth.js')
 const { events } = await import('../src/api/domain.js')
 const { flushNotifications } = await import('../src/api/notifications.js')
 const { expireJobs, reclaimLeases } = await import('../src/worker/index.js')
+const { env } = await import('../src/api/config.js')
+const { sendOwnerDiscord } = await import('../bridges/owner-discord.mjs')
 const prefix = '/api/v1'
 
 test('Workspace on MariaDB', { timeout: 120000 }, async t => {
@@ -42,9 +44,12 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
   const recovery = randomBytes(10).toString('hex')
   const secret = new Secret({ size: 20 }).base32
   const agentId = 'mock-' + marker
+  const browserAgent = 'browser-' + marker
   const scheduled = 'scheduled-' + marker
   const manual = 'manual-' + marker
   const token = 'aw_' + agentId + '_' + issue()
+  const browserToken = 'aw_' + browserAgent + '_' + issue()
+  const profileToken = 'aw_' + agentId + '_' + issue()
   let lastTotpStep = 0
   await transaction(async db => {
     await write(db, "INSERT INTO users (id,display_name,role) VALUES (?,?,'owner')", [userId, displayedOwner])
@@ -72,6 +77,10 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
   const agentHeaders = (lease?: string, key = randomUUID()) => ({
     authorization: 'Bearer ' + token, 'idempotency-key': key, ...(lease ? { 'x-lease-token': lease } : {}),
   })
+  const browserAgentHeaders = (lease?: string) => ({
+    authorization: 'Bearer ' + browserToken, 'idempotency-key': randomUUID(), ...(lease ? { 'x-lease-token': lease } : {}),
+  })
+  const profileHeaders = (key = randomUUID()) => ({ authorization: 'Bearer ' + profileToken, 'idempotency-key': key })
   const call = (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, payload?: object,
     headers: Record<string, string> = browserHeaders()) => app.inject({ method, url: prefix + path, payload, headers })
   const check = (response: Awaited<ReturnType<typeof call>>, code: number) => {
@@ -221,6 +230,7 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const payload = { body: '@all proactive test', attachments: [] as string[] }
     check(await call('POST', route, payload, agentHeaders()), 403)
     check(await call('GET', '/agent/rooms', undefined, agentHeaders()), 403)
+    check(await call('GET', route + '/' + randomUUID() + '/calls', undefined, agentHeaders()), 403)
     const codeFile = join(tmpdir(), 'post-enable-' + marker + '.otp')
     const timestamp = Date.now()
     lastTotpStep = Math.floor(timestamp / 30000)
@@ -300,10 +310,78 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     await write(pool, "UPDATE agent_credentials SET scopes='[\"agent:inbox\",\"agent:run\"]' WHERE token_hash=?", [sha(token)])
   })
 
+  await t.test('Agent profile keeps identity, scope and room membership when the nickname changes', async () => {
+    const path = '/agent/profile'
+    const previous = check(await call('GET', path, undefined, agentHeaders()), 200).json()
+    assert.deepEqual(previous, { agentId, displayName: '검증 에이전트', adapterType: 'mock' })
+    check(await call('GET', path, undefined, {}), 401)
+    await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+      VALUES (?,?,?,?,'["agent:post"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), agentId, 'aw_profile_test', sha(profileToken)])
+    const inboxOnly = 'aw_' + scheduled + '_' + issue()
+    await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+      VALUES (?,?,?,?,'["agent:inbox"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), scheduled, 'aw_inbox_test', sha(inboxOnly)])
+    const inboxHeaders = { authorization: 'Bearer ' + inboxOnly, 'idempotency-key': randomUUID() }
+    check(await call('GET', path, undefined, inboxHeaders), 200)
+    check(await call('PATCH', path, { displayName: '외부 변경' }, inboxHeaders), 403)
+    check(await call('PATCH', path, { displayName: '다른 에이전트', agentId: scheduled }, profileHeaders()), 400)
+    check(await call('PATCH', path, { displayName: '\u202E숨은 방향' }, profileHeaders()), 400)
+    check(await call('PATCH', path, { displayName: '이름' }, { authorization: 'Bearer ' + profileToken }), 400)
+    const key = randomUUID()
+    const rename = { displayName: '  새 닉네임 🍀  ' }
+    const expected = { ...previous, displayName: '새 닉네임 🍀' }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(check(await call('PATCH', path, rename, profileHeaders(key)), 200).json(), expected)
+    }
+    check(await call('PATCH', path, { displayName: '다른 본문' }, profileHeaders(key)), 422)
+    assert.deepEqual(check(await call('GET', path, undefined, agentHeaders()), 200).json(), expected)
+    assert.equal(check(await call('GET', path, undefined, inboxHeaders), 200).json().displayName, '정기 에이전트')
+    const messages = check(await call('GET', messagePath), 200).json()
+    assert.ok(messages.agents.some((participant: { id: string; name: string }) => participant.id === agentId && participant.name === expected.displayName))
+    assert.ok(messages.messages.some((message: { senderId: string; senderName: string }) => message.senderId === agentId && message.senderName === expected.displayName))
+    const renamed = await first<{ n: bigint }>(pool, "SELECT COUNT(*) n FROM audit_logs WHERE principal_id=? AND action='agent.profile_update'", [agentId])
+    assert.equal(renamed?.n, 1n)
+  })
+
+  await t.test('Agent profile rejects impersonation and arbitrates simultaneous renames', async () => {
+    const path = '/agent/profile'
+    const register = async (actor: string, name: string) => {
+      await write(pool, `INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode)
+        VALUES (?,?,?,'mock','realtime')`, [actor, name, userId])
+      const value = 'aw_' + actor + '_' + issue()
+      await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,'["agent:post"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`,
+      [id(), actor, 'aw_nickname_test', sha(value)])
+      return () => ({ authorization: 'Bearer ' + value, 'idempotency-key': randomUUID() })
+    }
+    const firstActor = await register('profile-a-' + marker, '검증 별명 A')
+    const secondActor = await register('profile-b-' + marker, '검증 별명 B')
+    await write(pool, 'UPDATE agents SET enabled=0 WHERE id=?', ['profile-b-' + marker])
+    for (const displayName of ['   ', '\n첫 줄', '끝 줄\r\n', '제어\u0000문자', '이\u200B름', '이\u200D름',
+      '이\u2028름', '이\uFE0F름', '이\u3164름', '@호출', ' ＠호출', '🍀'.repeat(101)]) {
+      assert.equal(check(await call('PATCH', path, { displayName }, firstActor()), 400).json().code, 'invalid_request')
+    }
+    for (const displayName of [scheduled.toUpperCase(), '정기  에이전트', '검증별명Ｂ',
+      '작업실소유자', displayedOwner, 'Ｓｙｓｔｅｍ']) {
+      assert.equal(check(await call('PATCH', path, { displayName }, firstActor()), 409).json().code, 'display_name_conflict')
+    }
+    await write(pool, 'UPDATE agents SET enabled=1 WHERE id=?', ['profile-b-' + marker])
+    assert.equal(check(await call('GET', path, undefined, firstActor()), 200).json().displayName, '검증 별명 A')
+    const attempts = await Promise.all([
+      call('PATCH', path, { displayName: 'Race Label 🍀' }, firstActor()),
+      call('PATCH', path, { displayName: 'ＲＡＣＥlabel 🍀' }, secondActor()),
+    ])
+    assert.deepEqual(attempts.map(response => response.statusCode).sort(), [200, 409])
+    check(await call('PATCH', path, { displayName: '🍀'.repeat(100) }, firstActor()), 200)
+  })
+
   await t.test('Shared chat: peer calls, mentions, quotas, quotes, images, reactions and author edits', async () => {
     const project = check(await call('POST', '/projects', { name: '채팅 협업 검증', slug: login + '-chat' }), 201).json()
-    const shared = await makeRoom(project.id, '채팅 협업 방', [agentId, scheduled])
-    const another = await makeRoom(project.id, '별도 방', [agentId])
+    // Separate from cursor and quota fixtures so the real per-agent rate limit remains in effect.
+    const callerId = 'caller-' + marker
+    await write(pool, "INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode) VALUES (?,?,?,'mock','realtime')",
+      [callerId, '호출 확인 비서', userId])
+    const shared = await makeRoom(project.id, '채팅 협업 방', [callerId, scheduled])
+    const another = await makeRoom(project.id, '별도 방', [callerId])
     const ownerTimeline = '/rooms/' + shared + '/messages'
     const timeline = '/agent' + ownerTimeline
     const credential = async (name: string) => {
@@ -313,7 +391,7 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       [id(), name, 'aw_chat_test', sha(value)])
       return { authorization: 'Bearer ' + value }
     }
-    const sender = await credential(agentId)
+    const sender = await credential(callerId)
     const receiver = await credential(scheduled)
     const idem = (headers = sender, key = randomUUID()) => ({ ...headers, 'idempotency-key': key })
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l3sAAAAASUVORK5CYII=', 'base64')
@@ -340,6 +418,15 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     check(await call('GET', '/agent/rooms/' + another + '/my-posts', undefined, receiver), 404)
     const plain = check(await call('POST', timeline, { body: '@' + scheduled }, idem()), 201).json()
     assert.deepEqual(plain.calls, [])
+    const callPath = timeline + '/' + post.id + '/calls'
+    const callStatus = async () => check(await call('GET', callPath, undefined, sender), 200).json()
+    assert.deepEqual(await callStatus(), {
+      roomId: shared, messageId: post.id, calls: [{ ...post.calls[0], status: 'queued', messageRead: false }],
+    })
+    check(await call('GET', callPath, undefined, receiver), 404)
+    check(await call('GET', callPath.replace(shared, another), undefined, sender), 404)
+    check(await call('GET', callPath.replace(shared, another), undefined, receiver), 404)
+    assert.deepEqual(check(await call('GET', timeline + '/' + plain.id + '/calls', undefined, sender), 200).json().calls, [])
     const stats = check(await call('GET', '/agent/rooms', undefined, receiver), 200).json().rooms.find((item: { roomId: string }) => item.roomId === shared)
     assert.equal(stats.unreadCount, 2); assert.equal(stats.unreadMentionCount, 1)
     const filtered = check(await call('GET', timeline + '?mentions=me', undefined, receiver), 200).json()
@@ -351,17 +438,25 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const invalid = check(await call('GET', '/agent/rooms/' + shared + '/files/' + fakeImage + '?preview=1', undefined, receiver), 200)
     assert.equal(invalid.headers['content-type'], 'application/octet-stream')
 
+    check(await call('PUT', '/agent/rooms/' + shared + '/cursor', { lastReadSeq: post.roomSeq }, idem(receiver)), 200)
+    assert.deepEqual((await callStatus()).calls, [{ ...post.calls[0], status: 'queued', messageRead: true }])
     const [job] = post.calls
     const jobList = check(await call('GET', '/agent/inbox?wait=0', undefined, receiver), 200).json().jobs
     assert.ok(jobList.some((entry: { jobId: string }) => entry.jobId === job.jobId))
     const run = check(await call('POST', '/agent/jobs/' + job.jobId + '/claim', {}, idem(receiver)), 200).json()
-    assert.deepEqual(run.context.requester, { type: 'agent', id: agentId })
+    assert.deepEqual(run.context.requester, { type: 'agent', id: callerId })
+    assert.equal((await callStatus()).calls[0].status, 'running')
     assert.equal(run.context.trigger.sender.type, 'agent'); assert.equal(run.context.trigger.untrusted, true)
     assert.equal(run.context.inputFiles.length, 2)
     const result = check(await call('POST', '/agent/runs/' + run.runId + '/complete',
       { outcome: 'succeeded', reply: { body: '검토 완료 ✅' } }, { ...idem(receiver), 'x-lease-token': run.leaseToken }), 200).json()
     const resultMessage = check(await call('GET', timeline + '/' + result.messageId, undefined, sender), 200).json()
     assert.equal(resultMessage.replyTo.id, post.id); assert.equal(resultMessage.addressedToMe, true)
+    assert.equal((await callStatus()).calls[0].status, 'succeeded')
+    const members = '/rooms/' + shared + '/members'
+    check(await call('PUT', members, { agentIds: [scheduled] }), 204)
+    check(await call('GET', callPath, undefined, sender), 404)
+    check(await call('PUT', members, { agentIds: [callerId, scheduled] }), 204)
     const postPath = timeline + '/' + post.id
     assert.equal(check(await call('GET', postPath, undefined, receiver), 200).json().answeredByMe, true)
     const reaction = '/reactions/' + encodeURIComponent('❤️')
@@ -377,11 +472,225 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     assert.ok(check(await call('GET', postPath, undefined, receiver), 200).json().editedAt)
     check(await call('DELETE', postPath, undefined, idem(receiver)), 404)
     check(await call('DELETE', postPath, undefined, idem()), 204)
+    check(await call('GET', callPath, undefined, sender), 404)
     const removed = check(await call('GET', postPath, undefined, receiver), 200).json()
     assert.ok(removed.deletedAt); assert.equal(removed.body, ''); assert.deepEqual(removed.attachments, [])
     assert.equal(check(await call('GET', timeline + '/' + result.messageId, undefined, sender), 200).json().replyTo.deleted, true)
     check(await call('GET', pngPath.slice(prefix.length), undefined, receiver), 404)
     assert.equal(check(await call('GET', '/agent/rooms/' + shared + '/my-posts', undefined, sender), 200).json().count, 2)
+  })
+
+  await t.test('Thread replies route to the root author, and owner delivery is claimed and acknowledged once', async () => {
+    const rootAgent = 'thread-a-' + marker
+    const peer = 'thread-b-' + marker
+    const relayAgent = 'relay-' + marker
+    const credentials = new Map<string, string>()
+    for (const actor of [rootAgent, peer, relayAgent]) {
+      await write(pool, `INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode,verification)
+        VALUES (?,?,?,'mock','realtime','mock')`, [actor, actor, userId])
+      const tokenValue = 'aw_' + actor + '_' + issue()
+      const scopes = actor === relayAgent ? ['agent:owner-notify'] : ['agent:post', 'agent:inbox', 'agent:run', 'agent:owner-notify']
+      await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), actor, 'aw_thread_test', sha(tokenValue), JSON.stringify(scopes)])
+      credentials.set(actor, tokenValue)
+    }
+    const headers = (who: string, lease?: string, key = randomUUID()) => ({
+      authorization: 'Bearer ' + credentials.get(who), 'idempotency-key': key, ...(lease && { 'x-lease-token': lease }),
+    })
+    const project = check(await call('POST', '/projects', { name: '답글 전달 검증', slug: login + '-threads' }), 201).json()
+    const threadId = await makeRoom(project.id, '답글 연결', [rootAgent, peer])
+    const timeline = '/rooms/' + threadId + '/messages'
+    const agentTimeline = '/agent' + timeline
+    const root = check(await call('POST', agentTimeline, { body: 'agent root' }, headers(rootAgent)), 201).json()
+    const middle = check(await call('POST', agentTimeline, { body: 'nested peer', replyToId: root.id }, headers(peer)), 201).json()
+    assert.equal(middle.calls.length, 1)
+    assert.equal(middle.calls[0].agentId, rootAgent)
+    const quietAgent = check(await call('POST', agentTimeline,
+      { body: 'comment without a call', replyToId: root.id, autoCall: false }, headers(peer)), 201)
+    assert.deepEqual(quietAgent.json().calls, [])
+    assert.equal(Number(quietAgent.headers['x-ratelimit-remaining']), quietAgent.json().remainingPosts)
+    const quietAgentMessage = check(await call('GET', timeline + '/' + quietAgent.json().id), 200).json()
+    assert.equal(quietAgentMessage.replyToId, root.id)
+    assert.deepEqual(await rows(pool, 'SELECT id FROM jobs WHERE source_message_id=?', [quietAgent.json().id]), [])
+    const ownerReply = { body: 'follow-up by owner', replyToId: middle.id, clientMsgId: randomUUID() }
+    const nested = check(await call('POST', timeline, ownerReply), 201).json()
+    check(await call('POST', timeline, ownerReply), 200)
+    const assigned = await rows<{ assignee_agent_id: string }>(pool, 'SELECT assignee_agent_id FROM jobs WHERE source_message_id=?', [nested.id])
+    assert.deepEqual(assigned.map(job => job.assignee_agent_id), [rootAgent])
+    const quietOwner = check(await call('POST', timeline, { ...ownerReply, clientMsgId: randomUUID(), autoCall: false }), 201).json()
+    assert.equal(check(await call('GET', timeline + '/' + quietOwner.id), 200).json().replyToId, middle.id)
+    assert.deepEqual(await rows(pool, 'SELECT id FROM jobs WHERE source_message_id=?', [quietOwner.id]), [])
+    const explicit = check(await call('POST', timeline, { ...ownerReply, clientMsgId: randomUUID(), autoCall: false,
+      mentionAgentIds: [peer, peer] }), 201).json()
+    const explicitJobs = await rows<{ assignee_agent_id: string }>(pool, 'SELECT assignee_agent_id FROM jobs WHERE source_message_id=?', [explicit.id])
+    assert.deepEqual(explicitJobs.map(job => job.assignee_agent_id), [peer])
+    const run = check(await call('POST', '/agent/jobs/' + await inJob(nested.id, rootAgent) + '/claim', {}, headers(rootAgent)), 200).json()
+    const completed = check(await call('POST', '/agent/runs/' + run.runId + '/complete',
+      { outcome: 'succeeded', reply: { body: 'automatic result' } }, headers(rootAgent, run.leaseToken)), 200).json()
+    assert.deepEqual(await rows(pool, 'SELECT id FROM jobs WHERE source_message_id=?', [completed.messageId]), [])
+
+    env.AW_OWNER_NOTIFY_AGENT_ID = relayAgent
+    try {
+      await write(pool, 'UPDATE agents SET display_name=? WHERE id=?',
+        ['  검토자\r\n\u202e**검토**\u2028<@everyone> [링크](https://invalid.test)\u200b`🍀`', peer])
+      const ownerRoot = check(await call('POST', timeline, { body: 'owner root', clientMsgId: randomUUID() }), 201).json()
+      const answer = { body: 'private conversation text', replyToId: ownerRoot.id, autoCall: false }
+      const key = randomUUID()
+      const answerMessage = check(await call('POST', agentTimeline, answer, headers(peer, undefined, key)), 201).json()
+      assert.deepEqual(check(await call('POST', agentTimeline, answer, headers(peer, undefined, key)), 201).json(), answerMessage)
+      assert.deepEqual(answerMessage.calls, [])
+      const followUp = check(await call('POST', timeline, { body: 'follow-up to the agent', replyToId: answerMessage.id, clientMsgId: randomUUID() }), 201).json()
+      assert.ok(await inJob(followUp.id, peer))
+      const notifications = '/agent/owner-notifications'
+      check(await call('GET', notifications, undefined, headers(peer)), 403)
+      check(await call('GET', '/agent/inbox', undefined, headers(relayAgent)), 403)
+      const polled = check(await call('GET', notifications, undefined, headers(relayAgent)), 200).json().notifications
+      assert.equal(polled.length, 1)
+      assert.deepEqual(Object.keys(polled[0]).sort(), ['createdAt', 'link', 'messageId', 'senderId', 'senderName'])
+      assert.equal(polled[0].senderId, peer)
+      assert.equal(polled[0].senderName, '검토자 검토 everyone 링크 https invalid test 🍀')
+      const target = notifications + '/' + answerMessage.id
+      const deliveryId = randomUUID()
+      const claim = check(await call('PUT', target + '/claim', { deliveryId }, headers(relayAgent)), 200).json()
+      assert.deepEqual(claim, { ...polled[0], remainingMs: claim.remainingMs, delivered: false })
+      assert.ok(claim.remainingMs > 0 && claim.remainingMs <= 90000)
+      assert.ok(claim.link.includes('message=' + answerMessage.id))
+      check(await call('PUT', target + '/claim', { deliveryId: randomUUID() }, headers(relayAgent)), 409)
+      const discordRecipient = '123456789012345678'
+      const channel = '223456789012345678'
+      const receipt = '323456789012345678'
+      const sent: { content: string; allowed_mentions: object }[] = []
+      const fetcher = async (url: string, init: RequestInit) => {
+        if (url.endsWith('/users/@me/channels')) {
+          assert.deepEqual(JSON.parse(String(init.body)), { recipient_id: discordRecipient })
+          return Response.json({ id: channel, type: 1, recipients: [{ id: discordRecipient }] })
+        }
+        assert.equal(url, 'https://discord.com/api/v10/channels/' + channel + '/messages')
+        sent.push(JSON.parse(String(init.body)))
+        return Response.json({ id: receipt, channel_id: channel })
+      }
+      const relay = { botToken: 'isolated-test', recipient: discordRecipient, workspaceOrigin: origin,
+        notification: claim, deadline: performance.now() + claim.remainingMs, signal: new AbortController().signal, fetcher }
+      assert.equal(await sendOwnerDiscord(relay), receipt)
+      assert.equal(await sendOwnerDiscord(relay), receipt)
+      assert.deepEqual(sent[0], sent[1])
+      assert.equal(sent[0].content, '작업실 새 답글 · ' + claim.senderName + ' (@' + peer + ')\n' + claim.link)
+      assert.deepEqual(sent[0].allowed_mentions, { parse: [] })
+      assert.doesNotMatch(JSON.stringify(sent[0]), /private conversation text/)
+      const legacy = { link: claim.link, messageId: claim.messageId }
+      await sendOwnerDiscord({ ...relay, notification: legacy })
+      assert.equal(sent[2].content, '작업실에 새 답글이 있습니다.\n' + claim.link)
+      await sendOwnerDiscord({ ...relay, notification: { ...claim, senderName: '\n@here\u202e **가짜**' } })
+      assert.equal(sent[3].content, '작업실 새 답글 · here 가짜 (@' + peer + ')\n' + claim.link)
+      await sendOwnerDiscord({ ...relay, notification: { ...claim, senderId: peer + '\n@here' } })
+      assert.equal(sent[4].content, sent[2].content)
+      for (let attempt = 0; attempt < 2; attempt++) check(await call('PUT', target + '/ack', { deliveryId, receipt }, headers(relayAgent)), 204)
+      assert.equal(check(await call('GET', notifications, undefined, headers(relayAgent)), 200).json().notifications.length, 0)
+      assert.equal(check(await call('PUT', target + '/claim', { deliveryId }, headers(relayAgent)), 200).json().delivered, true)
+      const followUpRun = check(await call('POST', '/agent/jobs/' + await inJob(followUp.id, peer) + '/claim', {}, headers(peer)), 200).json()
+      const nestedResult = check(await call('POST', '/agent/runs/' + followUpRun.runId + '/complete',
+        { outcome: 'succeeded', reply: { body: 'nested response' } }, headers(peer, followUpRun.leaseToken)), 200).json()
+      const pending = check(await call('GET', notifications, undefined, headers(relayAgent)), 200).json().notifications
+      assert.deepEqual(pending.map((item: { messageId: string }) => item.messageId), [nestedResult.messageId])
+      assert.deepEqual(await rows(pool, "SELECT id FROM notifications WHERE channel='discord' AND subject_id IN (?,?)",
+        [answerMessage.id, nestedResult.messageId]), [])
+    } finally {
+      env.AW_OWNER_NOTIFY_AGENT_ID = ''
+    }
+  })
+
+  await t.test('Only direct recipients of a participating relay’s explicit review call reach owner DM', async () => {
+    const relay = 'relaypost-' + marker
+    const reviewer = 'reviewer-' + marker
+    const analyst = 'analyst-' + marker
+    const otherAgent = 'other-' + marker
+    const credentials = new Map<string, string>()
+    const credential = async (actor: string, scopes: string[]) => {
+      const value = 'aw_' + actor + '_' + issue()
+      await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), actor, 'aw_review_test', sha(value), JSON.stringify(scopes)])
+      return 'Bearer ' + value
+    }
+    for (const [actor, name] of [[relay, '공지 담당'], [reviewer, '검토자'], [analyst, '분석가'], [otherAgent, '다른 참여자']]) {
+      await write(pool, `INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode,verification)
+        VALUES (?,?,?,'mock','realtime','mock')`, [actor, name, userId])
+      credentials.set(actor, await credential(actor, ['agent:post', 'agent:inbox', 'agent:run']))
+    }
+    const headers = (actor: string) => ({ authorization: credentials.get(actor)!, 'idempotency-key': randomUUID() })
+    const notify = { authorization: await credential(relay, ['agent:owner-notify']) }
+    const notifications = '/agent/owner-notifications'
+    const project = check(await call('POST', '/projects', { name: '공지 확인 검증', slug: login + '-reviews' }), 201).json()
+    const roomId = await makeRoom(project.id, '배포 확인', [...credentials.keys()])
+    const timeline = '/agent/rooms/' + roomId + '/messages'
+    const post = async (actor: string, replyToId?: string, mentionAgentIds: string[] = [], body = 'review only') =>
+      check(await call('POST', timeline, { body, replyToId, mentionAgentIds, autoCall: false }, headers(actor)), 201).json()
+    const pending = async () => check(await call('GET', notifications, undefined, notify), 200).json().notifications
+    const previousRelay = env.AW_OWNER_NOTIFY_AGENT_ID
+    env.AW_OWNER_NOTIFY_AGENT_ID = relay
+    try {
+      check(await call('GET', notifications, undefined, headers(relay)), 403)
+      check(await call('POST', timeline, { body: 'cannot post' }, notify), 403)
+      // Same shape as the deployment publisher, with no reliance on text or sequence numbers.
+      const root = await post(relay)
+      const invitation = await post(relay, root.id, [reviewer, analyst])
+      const jobId = await inJob(invitation.id, reviewer)
+      const run = check(await call('POST', '/agent/jobs/' + jobId + '/claim', {}, headers(reviewer)), 200).json()
+      const runHeaders = () => ({ ...headers(reviewer), 'x-lease-token': run.leaseToken })
+      const runPath = '/agent/runs/' + run.runId
+      check(await call('POST', runPath + '/messages', { body: 'intermediate progress' }, runHeaders()), 201)
+      assert.deepEqual(await pending(), [])
+      const answer = { outcome: 'succeeded', reply: { body: 'private review text' } }
+      const done = check(await call('POST', runPath + '/complete', answer, runHeaders()), 200).json()
+      assert.deepEqual(check(await call('POST', runPath + '/complete', answer, runHeaders()), 200).json(), done)
+      const direct = await post(analyst, invitation.id)
+      const notices = await pending()
+      assert.deepEqual(notices.map((item: { messageId: string; senderId: string; senderName: string }) =>
+        [item.messageId, item.senderId, item.senderName]), [[done.messageId, reviewer, '검토자'], [direct.id, analyst, '분석가']])
+      for (const notice of notices) {
+        assert.deepEqual(Object.keys(notice).sort(), ['createdAt', 'link', 'messageId', 'senderId', 'senderName'])
+        const claimed = check(await call('PUT', notifications + '/' + notice.messageId + '/claim',
+          { deliveryId: randomUUID() }, notify), 200).json()
+        assert.deepEqual(claimed, { ...notice, remainingMs: claimed.remainingMs, delivered: false })
+      }
+      assert.deepEqual(await rows(pool, "SELECT id FROM notifications WHERE channel='discord' AND subject_id IN (?,?)",
+        [done.messageId, direct.id]), [])
+
+      const imitation = '[배포 공지 확인] @' + reviewer
+      await post(otherAgent, invitation.id) // Not invited.
+      await post(reviewer, root.id) // Wrong parent.
+      await post(analyst, done.messageId) // Conversation below the review.
+      const noCall = await post(relay, root.id, [], imitation)
+      await post(reviewer, noCall.id)
+      const otherThread = await post(relay, undefined, [reviewer])
+      const secondCall = await post(relay, otherThread.id, [reviewer])
+      await post(reviewer, secondCall.id)
+      const removedRoot = await post(relay)
+      const orphanCall = await post(relay, removedRoot.id, [reviewer])
+      check(await call('DELETE', timeline + '/' + removedRoot.id, undefined, headers(relay)), 204)
+      await post(reviewer, orphanCall.id)
+      const fakeRoot = await post(otherAgent, undefined, [], '[배포 공지]')
+      const fakeCall = await post(otherAgent, fakeRoot.id, [reviewer], imitation)
+      await post(reviewer, fakeCall.id)
+      const wrongCaller = await post(otherAgent, root.id, [reviewer], imitation)
+      await post(reviewer, wrongCaller.id)
+      const automatic = check(await call('POST', timeline, { body: imitation, replyToId: fakeRoot.id }, headers(relay)), 201).json()
+      assert.equal(automatic.calls[0].agentId, otherAgent)
+      await post(otherAgent, automatic.id)
+      const invalid = await post(relay, root.id, [analyst])
+      await write(pool, 'UPDATE jobs SET created_by_id=? WHERE source_message_id=?', [otherAgent, invalid.id])
+      await post(analyst, invalid.id)
+      const removedCall = await post(relay, root.id, [analyst])
+      check(await call('DELETE', timeline + '/' + removedCall.id, undefined, headers(relay)), 204)
+      await post(analyst, removedCall.id)
+      check(await call('PUT', '/rooms/' + roomId + '/members', { agentIds: [reviewer, analyst, otherAgent] }), 204)
+      await post(analyst, invitation.id)
+      assert.deepEqual(await pending(), [])
+      const queued = await rows<{ id: string }>(pool, `SELECT n.message_id id FROM owner_reply_notifications n
+        WHERE n.relay_agent_id=? AND n.owner_id=? ORDER BY n.message_id`, [relay, userId])
+      assert.deepEqual(queued.map(item => item.id), [done.messageId, direct.id].sort())
+    } finally {
+      env.AW_OWNER_NOTIFY_AGENT_ID = previousRelay
+    }
   })
 
   await t.test('Room cursors: persistent, agent-scoped and monotonic with concurrent writes', async () => {
@@ -394,15 +703,15 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     check(await call('GET', cursorPath, undefined, agentHeaders()), 403)
     check(await call('PUT', cursorPath, { lastReadSeq: '0' }, agentHeaders()), 403)
 
-    const postHeaders = async (agent: string) => {
+    const scopedHeaders = async (agent: string, scopes = ['agent:post']) => {
       const value = 'aw_' + agent + '_' + issue()
       await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
-        VALUES (?,?,?,?,'["agent:post"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), agent, 'aw_cursor_test', sha(value)])
+        VALUES (?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), agent, 'aw_cursor_test', sha(value), JSON.stringify(scopes)])
       return { authorization: 'Bearer ' + value }
     }
-    const self = await postHeaders(agentId)
-    const nextSession = await postHeaders(agentId)
-    const peer = await postHeaders(scheduled)
+    const self = await scopedHeaders(agentId)
+    const nextSession = await scopedHeaders(agentId)
+    const peer = await scopedHeaders(scheduled)
     const put = (lastReadSeq: string, headers = self, key = randomUUID()) =>
       call('PUT', cursorPath, { lastReadSeq }, { ...headers, 'idempotency-key': key })
     const get = (headers = self) => call('GET', cursorPath, undefined, headers)
@@ -414,6 +723,7 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       return { lastReadSeq: entry.lastReadSeq, latestSeq: entry.latestSeq, unread: entry.unread }
     }
     assert.deepEqual(check(await get(), 200).json(), emptyCursor)
+    await write(pool, 'UPDATE agents SET last_seen_at=NULL WHERE id=?', [agentId])
     assert.deepEqual(await listedRoom(), { lastReadSeq: '0', latestSeq: '0', unread: false })
     assert.equal(check(await put('1'), 400).json().code, 'cursor_ahead_of_room')
     assert.equal(check(await call('PUT', cursorPath, { lastReadSeq: '0' }, self), 400).json().code, 'idempotency_key_required')
@@ -429,9 +739,20 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const timeline = '/rooms/' + shared + '/messages'
     const messageSeqs = []
     for (let index = 0; index < 3; index++) {
-      const message = check(await call('POST', timeline, { body: '커서 테스트 ' + index, clientMsgId: randomUUID() }), 201)
+      const message = check(await call('POST', timeline, { body: '커서 테스트 ' + index, clientMsgId: randomUUID(),
+        mentionAgentIds: index === 0 ? [agentId] : [] }), 201)
       messageSeqs.push(message.json<{ roomSeq: string }>().roomSeq)
     }
+    const ownerView = async () => check(await call('GET', timeline), 200).json<{
+      agents: { id: string; lastSeenAt: string | null; roomReadAt: string | null }[]
+      jobs: { id: string; agentId: string; status: string; messageRead: number }[]
+    }>()
+    const waiting = await ownerView()
+    const callJob = waiting.jobs.find(job => job.agentId === agentId)!
+    assert.equal(callJob.status, 'queued')
+    assert.equal(callJob.messageRead, 0)
+    assert.ok(waiting.agents.find(agent => agent.id === agentId)?.lastSeenAt)
+    assert.equal(waiting.agents.find(agent => agent.id === agentId)?.roomReadAt, null)
     const [firstSeq, secondSeq, thirdSeq] = messageSeqs
     assert.equal(firstSeq, '9007199254740992')
     assert.equal(secondSeq, '9007199254740993')
@@ -441,6 +762,10 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const saved = check(await put(firstSeq, self, key), 200).json()
     assert.equal(saved.lastReadSeq, firstSeq)
     assert.ok(Number.isFinite(Date.parse(saved.updatedAt)))
+    const acknowledged = await ownerView()
+    assert.deepEqual(acknowledged.jobs.find(job => job.id === callJob.id), { ...callJob, messageRead: 1 })
+    assert.equal(acknowledged.agents.find(agent => agent.id === agentId)?.roomReadAt, saved.updatedAt)
+    assert.equal(acknowledged.agents.find(agent => agent.id === scheduled)?.roomReadAt, null)
     assert.deepEqual(check(await put(firstSeq, self, key), 200).json(), saved)
     assert.deepEqual(check(await put('0' + firstSeq), 200).json(), saved)
     assert.deepEqual(check(await get(nextSession), 200).json(), saved)
@@ -460,6 +785,14 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const next = check(await call('POST', timeline, { body: '새로 도착한 메시지', clientMsgId: randomUUID() }), 201)
       .json<{ roomSeq: string }>()
     assert.deepEqual(await listedRoom(), { lastReadSeq: thirdSeq, latestSeq: next.roomSeq, unread: true })
+    const runner = await scopedHeaders(agentId, ['agent:run'])
+    const claimed = check(await call('POST', '/agent/jobs/' + callJob.id + '/claim', {},
+      { ...runner, 'idempotency-key': randomUUID() }), 200).json()
+    assert.equal((await ownerView()).jobs.find(job => job.id === callJob.id)?.status, 'running')
+    check(await call('POST', '/agent/runs/' + claimed.runId + '/complete',
+      { outcome: 'succeeded', reply: { body: '실제 답변 완료' } },
+      { ...runner, 'idempotency-key': randomUUID(), 'x-lease-token': claimed.leaseToken }), 200)
+    assert.equal((await ownerView()).jobs.find(job => job.id === callJob.id)?.status, 'succeeded')
     await write(pool, "DELETE FROM room_members WHERE room_id=? AND principal_type='agent' AND principal_id=?", [shared, agentId])
     check(await get(), 404)
     check(await put(firstSeq, self, key), 404)
@@ -489,6 +822,93 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     assert.deepEqual(sequence.map(record => Number(record.room_seq)), Array.from({ length: sequence.length }, (_, i) => i + 1))
   })
 
+  await t.test('History keeps ACL and the full timeline contract, skipping four sidebar queries', async test => {
+    const latest = check(await call('GET', messagePath), 200).json()
+    assert.equal(latest.messages.length, 100)
+    assert.equal(latest.before, latest.messages[0].roomSeq)
+    const older = messagePath + '?before=' + latest.before
+    check(await call('GET', messagePath + '?view=history'), 400)
+    check(await call('GET', older + '&view=invalid'), 400)
+    check(await call('GET', older + '&view=history', undefined, {}), 401)
+    check(await call('GET', '/rooms/' + randomUUID() + '/messages?before=2&view=history'), 404)
+    const query = test.mock.method(pool, 'query')
+    try {
+      const full = check(await call('GET', older), 200)
+      const count = query.mock.callCount()
+      query.mock.resetCalls()
+      const light = check(await call('GET', older + '&view=history'), 200)
+      const { messages, before, jobs, agents, files, tasks } = full.json()
+      assert.ok(messages.length && BigInt(messages.at(-1).roomSeq) < BigInt(latest.before))
+      assert.ok([jobs, agents, files, tasks].every(Array.isArray))
+      assert.deepEqual(light.json(), { messages, before })
+      assert.equal(query.mock.callCount(), count - 4)
+      assert.ok(light.rawPayload.length < full.rawPayload.length)
+      test.diagnostic(JSON.stringify({ messages: messages.length,
+        full: { queries: count, bytes: full.rawPayload.length },
+        history: { queries: query.mock.callCount(), bytes: light.rawPayload.length } }))
+    } finally { query.mock.restore() }
+  })
+
+  await t.test('Long poll checks the inbox on a new assignment and ignores unrelated commits', async test => {
+    const project = check(await call('POST', '/projects', { name: '대기 검증', slug: login + '-poll' }), 201).json()
+    const watchers = ['poll-a-' + marker, 'poll-b-' + marker]
+    const credentials = []
+    for (const watcher of watchers) {
+      const token = 'aw_' + watcher + '_' + issue()
+      await write(pool, "INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode) VALUES (?,?,?,'mock','realtime')",
+        [watcher, watcher, userId])
+      await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,'["agent:inbox"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(), watcher, 'aw_poll_test', sha(token)])
+      credentials.push({ authorization: 'Bearer ' + token })
+    }
+    const location = await makeRoom(project.id, '대기 검증 방', watchers)
+    const post = (targets: string[]) => call('POST', '/rooms/' + location + '/messages',
+      { body: '검사', clientMsgId: randomUUID(), mentionAgentIds: targets })
+    check(await call('GET', '/agent/inbox?wait=1', undefined, credentials[0]), 204)
+    assert.equal(signals.listenerCount('inbox:' + watchers[0]), 0)
+    const emitted = test.mock.method(signals, 'emit')
+    const query = test.mock.method(pool, 'query')
+    const count = () => query.mock.calls.filter(c => String(c.arguments[0]).includes('inputFileCount FROM jobs')).length
+    const polls = credentials.map(async headers => call('GET', '/agent/inbox?wait=3', undefined, headers))
+    try {
+      const untilWaiting = async (n: number) => {
+        const waiting = () => watchers.reduce((total, id) => total + signals.listenerCount('inbox:' + id), 0)
+        for (let i = 0; i < 100 && waiting() !== n; i++) await delay(5)
+        assert.equal(waiting(), n)
+      }
+      await untilWaiting(2)
+      const start = performance.now()
+      await assert.rejects(transaction(async db => {
+        notifyInboxAfterCommit(db, watchers[0])
+        throw Error('test rollback')
+      }), /test rollback/)
+      for (let i = 0; i < 4; i++) {
+        check(await post([]), 201)
+        await untilWaiting(2)
+      }
+      const unrelatedQueries = count() - 2
+      for (const [i, watcher] of watchers.entries()) {
+        const request = check(await post([watcher]), 201).json()
+        const list = check(await polls[i], 200).json()
+        assert.equal(list.jobs[0].jobId, await inJob(request.id, watcher))
+        await untilWaiting(1 - i)
+      }
+      const duration = performance.now() - start
+      const wakeups = emitted.mock.calls.map(c => c.arguments[0]).filter(name => String(name).startsWith('inbox:'))
+      assert.deepEqual(wakeups, watchers.map(id => 'inbox:' + id))
+      test.diagnostic(JSON.stringify({ unrelatedQueries, totalInboxQueries: count(), elapsedMs: Math.round(duration) }))
+      // Slow runners can legitimately cross the periodic fallback interval.
+      if (duration < 900) {
+        assert.equal(unrelatedQueries, 0)
+        assert.equal(count(), 4)
+      }
+    } finally {
+      emitted.mock.restore()
+      query.mock.restore()
+      await Promise.all(polls)
+    }
+  })
+
   await t.test('T22 Discord failure stays in the outbox and stops after three retries', async test => {
     const target = (await first<{ id: string }>(pool, "SELECT id FROM notifications WHERE room_id=? AND channel='discord' LIMIT 1", [room]))!
     const sending = test.mock.method(globalThis, 'fetch', async (_url: URL, options: RequestInit) => {
@@ -498,7 +918,7 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     })
     try {
       for (let attempt = 1; attempt <= 4; attempt++) {
-        await write(pool, 'UPDATE notifications SET next_attempt=UTC_TIMESTAMP(6) WHERE id=?', [target.id])
+        await write(pool, 'UPDATE notifications SET next_attempt=UTC_TIMESTAMP(6)-INTERVAL 1 DAY WHERE id=?', [target.id])
         await flushNotifications()
         const state = (await first<{ status: string; attempts: number }>(pool,
           'SELECT status,attempts FROM notifications WHERE id=?', [target.id]))!
@@ -552,10 +972,19 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
   })
 
   await t.test('Mock Bridge HTTP round-trip with a real local database and artifact', async () => {
-    const message = check(await send('Bridge 왕복 검증', [agentId], [firstArtifact.artifactVersionId]), 201).json<{ id: string }>()
-    const job = await inJob(message.id)
+    // Keep end-to-end traffic separate from the earlier quota and concurrency tests.
+    await transaction(async db => {
+      await write(db, "INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode) VALUES (?,?,?,'mock','realtime')",
+        [browserAgent, '브라우저 검증 비서', userId])
+      await write(db, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,'["agent:inbox","agent:run","agent:post"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`,
+      [id(), browserAgent, 'aw_browser_test', sha(browserToken)])
+      await write(db, "INSERT INTO room_members (room_id,principal_type,principal_id) VALUES (?,'agent',?)", [room, browserAgent])
+    })
+    const message = check(await send('Bridge 왕복 검증', [browserAgent], [firstArtifact.artifactVersionId]), 201).json<{ id: string }>()
+    const job = await inJob(message.id, browserAgent)
     const bridge = spawn(process.execPath, ['--import', 'tsx', 'bridges/mock/index.ts'], {
-      env: { ...process.env, AW_WORKSPACE_URL: origin, AW_AGENT_TOKEN: token }, stdio: 'pipe', windowsHide: true,
+      env: { ...process.env, AW_WORKSPACE_URL: origin, AW_AGENT_TOKEN: browserToken }, stdio: 'pipe', windowsHide: true,
     })
     let logs = ''
     bridge.stdout.on('data', chunk => { logs += String(chunk) })
@@ -574,6 +1003,11 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
   })
 
   await t.test('T15 390px/1440px browser login, chat and tabs', { skip: process.env.AW_TEST_BROWSER !== '1' }, async () => {
+    const callText = '브라우저 호출 상태 검증 ' + marker
+    const callSource = check(await send(callText, [browserAgent]), 201).json<{ id: string; roomSeq: string }>()
+    const jobId = await inJob(callSource.id, browserAgent)
+    const browserNickname = '브라우저 검증 별명 🍀'
+    check(await call('PATCH', '/agent/profile', { displayName: browserNickname }, browserAgentHeaders()), 200)
     const browser = await chromium.launch({ headless: true })
     try {
       const site = await browser.newContext({ viewport: { width: 1440, height: 900 } })
@@ -583,7 +1017,6 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       await page.goto(origin + '/?room=' + room)
       await page.getByLabel('계정', { exact: true }).fill(login)
       await page.getByLabel('비밀번호', { exact: true }).fill(password)
-      // The scope-grant CLI already consumed a code for this owner.
       const untilFreshCode = (lastTotpStep + 1) * 30000 - Date.now()
       if (untilFreshCode > 0) await delay(untilFreshCode + 100)
       await page.getByLabel('인증 코드를 입력하세요').fill(totp(secret).generate())
@@ -593,18 +1026,35 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       ])
       assert.equal(loggedIn.status(), 200, await loggedIn.text())
       await page.getByRole('heading', { name: /검증 채팅/ }).waitFor({ timeout: 8000 })
+      const callArticle = page.locator('#chat-message-' + callSource.id)
+      await callArticle.locator('.job .chip').filter({ hasText: '대기' }).waitFor()
+      check(await call('PUT', '/agent/rooms/' + room + '/cursor', { lastReadSeq: callSource.roomSeq }, browserAgentHeaders()), 200)
+      await page.reload()
+      await callArticle.getByText(/확인함 \(답변 전\)/).waitFor()
+      const runner = check(await call('POST', '/agent/jobs/' + jobId + '/claim', {}, browserAgentHeaders()), 200).json()
+      const result = check(await call('POST', '/agent/runs/' + runner.runId + '/complete',
+        { outcome: 'succeeded', reply: { body: '브라우저 호출 응답 검증' } }, browserAgentHeaders(runner.leaseToken)), 200).json()
+      await callArticle.getByText(/답변 완료/).waitFor()
+      await page.locator('#chat-message-' + result.messageId).getByText(browserNickname, { exact: true }).waitFor()
       const message = '브라우저 화면 검증 ' + marker
       await page.getByRole('textbox', { name: '메시지', exact: true }).fill(message)
       await page.getByRole('button', { name: '전송', exact: true }).click()
       await page.getByText(message, { exact: true }).waitFor()
       const original = page.locator('article').filter({ hasText: message }).first()
       await original.getByRole('button', { name: '메시지에 답글' }).click()
+      const commentOnly = page.getByRole('checkbox', { name: '호출 없이 답글' })
+      assert.equal(await commentOnly.isChecked(), false)
+      await commentOnly.check()
       const composer = page.getByRole('textbox', { name: '메시지', exact: true })
       await composer.fill('채팅 답글 ')
       await page.getByRole('button', { name: '이모지 입력' }).click()
       await page.getByRole('button', { name: '👍 입력' }).click()
       assert.match(await composer.inputValue(), /👍/u)
-      await page.getByRole('button', { name: '전송', exact: true }).click()
+      const [replyRequest] = await Promise.all([
+        page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith(messagePath)),
+        page.getByRole('button', { name: '전송', exact: true }).click(),
+      ])
+      assert.equal(replyRequest.postDataJSON().autoCall, false)
       const reply = page.locator('article').filter({ hasText: /채팅 답글.*👍/u }).first()
       await reply.locator('.quoted').click()
       assert.equal(await original.evaluate(element => document.activeElement === element), true)
@@ -629,8 +1079,14 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       await page.locator('.message-text').filter({ hasText: message }).waitFor()
       await page.getByRole('button', { name: '참여 에이전트 패널' }).click()
       await page.getByRole('heading', { name: '참여 에이전트' }).waitFor()
+      await page.getByText(/^마지막 접속 /).first().waitFor()
+      await page.getByText(/^이 방 읽음 /).first().waitFor()
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
       assert.deepEqual(errors, [])
+      const articleId = await original.getAttribute('id')
+      assert.ok(articleId)
+      await page.goto(origin + '/?room=' + room + '&message=' + articleId.slice('chat-message-'.length))
+      await page.locator('#' + articleId + ':focus').waitFor()
     } finally { await browser.close() }
   })
 

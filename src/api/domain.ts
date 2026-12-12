@@ -1,7 +1,7 @@
 import type { FastifyRequest } from 'fastify'
 import type { Principal } from './auth.js'
 import { audit, open, seal, sha } from './auth.js'
-import { counter, first, id, pool, rows, transaction, write } from './db.js'
+import { counter, first, id, notifyInboxAfterCommit, pool, rows, transaction, write } from './db.js'
 import type { Db } from './db.js'
 import { missing, Problem, unique } from './problem.js'
 
@@ -36,6 +36,34 @@ export async function permittedAgent(db: Query, roomId: string, agentId: string)
     ON m.principal_type='agent' AND m.principal_id=a.id WHERE m.room_id=? AND a.id=? AND a.enabled=1`, [roomId, agentId])
   if (!target) throw new Problem(400, 'invalid_assignee')
   return target
+}
+type ReplyAuthor = { type: 'user' | 'agent' | 'system'; id: string; deletedAt: Date | null; jobRunId: string | null }
+export async function replyAuthors(db: Db, roomId: string, replyToId: string) {
+  const trail = await rows<ReplyAuthor & { parentId: string | null; depth: number }>(db, `
+    WITH RECURSIVE thread AS (
+      SELECT id,reply_to_id,parent.room_seq,sender_type,sender_id,deleted_at,job_run_id,0 depth FROM messages parent
+      WHERE parent.id=? AND parent.room_id=?
+      UNION ALL
+      SELECT parent.id,parent.reply_to_id,parent.room_seq,parent.sender_type,parent.sender_id,parent.deleted_at,parent.job_run_id,thread.depth+1
+      FROM messages parent JOIN thread ON parent.id=thread.reply_to_id
+      WHERE parent.room_id=? AND parent.room_seq<thread.room_seq
+    )
+    SELECT sender_type type,sender_id id,deleted_at deletedAt,job_run_id jobRunId,reply_to_id parentId,depth
+    FROM thread WHERE depth=0 OR reply_to_id IS NULL ORDER BY depth`, [replyToId, roomId, roomId])
+  if (!trail.length) throw missing()
+  const root = trail.at(-1)!
+  if (root.parentId !== null) throw missing()
+  return { parent: trail[0], root }
+}
+export async function replyAgent(db: Db, roomId: string, caller: Pick<Principal, 'type' | 'id'>,
+  authors: Awaited<ReturnType<typeof replyAuthors>>) {
+  const { root, parent } = authors
+  const target = root.type === 'user' && caller.type === 'user' && root.id === caller.id ? parent : root
+  if (target.deletedAt || target.type !== 'agent' || target.id === caller.id) return
+  return await first<{ id: string; delivery_mode: string; default_job_ttl_sec: number }>(db, `
+    SELECT a.id,a.delivery_mode,a.default_job_ttl_sec FROM agents a JOIN room_members m
+    ON m.principal_type='agent' AND m.principal_id=a.id WHERE m.room_id=? AND a.id=? AND a.enabled=1 AND m.can_post=1`,
+  [roomId, target.id])
 }
 type Event = { type: string; id: string; data?: object }
 export async function events(db: Db, room: Pick<Room, 'id' | 'project_id'>, items: Event[]) {
@@ -79,6 +107,7 @@ export async function addJob(db: Db, room: Room, caller: Pick<Principal, 'type' 
   [jobId, room.project_id, room.id, message ? 'reply' : 'task', target.id, message, task, policy + '\n\n' + instruction,
     JSON.stringify(constraints), [message ? 'mention' : 'task', message ?? task, target.id].join(':'), target.delivery_mode, ttl, caller.type, caller.id])
   for (const file of unique(files)) await write(db, 'INSERT INTO job_inputs VALUES (?,?)', [jobId, file])
+  notifyInboxAfterCommit(db, target.id)
   return { type: 'job.updated', id: jobId, data: { status: 'queued' } }
 }
 export async function getJob(db: Query, jobId: string, lock = false) {

@@ -11,7 +11,7 @@ import { parse, Problem, strict, text } from './problem.js'
 export type User = { type: 'user'; id: string; displayName: string; role: string; session: string }
 export type Agent = { type: 'agent'; id: string; adapter: string; mode: string; scopes: string[] }
 export type Principal = User | Agent
-export type AgentScope = 'agent:run' | 'agent:inbox' | 'agent:post'
+export type AgentScope = 'agent:run' | 'agent:inbox' | 'agent:post' | 'agent:owner-notify'
 const sessionCookie = '__Host-aw_session'
 const loginCookie = '__Host-aw_login'
 const cookie = { path: '/', httpOnly: true, sameSite: 'lax', secure: true } as const

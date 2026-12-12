@@ -26,6 +26,14 @@ export function write(db: Db | typeof pool, sql: string, args: unknown[] = []) {
   return db.query<UpsertResult>(sql, args)
 }
 export const signals = new EventEmitter().setMaxListeners(0)
+// Only wake targeted long polls after the transaction that created the jobs is visible.
+// A pooled connection has at most one active transaction. Discard marks even on retries.
+const newAssignments = new WeakMap<Db, Set<string>>()
+export function notifyInboxAfterCommit(db: Db, agentId: string) {
+  const ids = newAssignments.get(db)
+  if (ids) ids.add(agentId)
+  else newAssignments.set(db, new Set([agentId]))
+}
 export async function transaction<T>(fn: (db: Db) => Promise<T>, retryDeadlock = true): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const db = await pool.getConnection()
@@ -34,26 +42,29 @@ export async function transaction<T>(fn: (db: Db) => Promise<T>, retryDeadlock =
       const output = await fn(db)
       await db.commit()
       signals.emit('commit')
+      for (const agentId of newAssignments.get(db) ?? []) signals.emit('inbox:' + agentId)
       return output
     } catch (error) {
       await db.rollback().catch(() => {})
       if (!(retryDeadlock && attempt === 0 && (error as { errno?: number }).errno === 1213)) throw error
     } finally {
+      newAssignments.delete(db)
       db.release()
     }
   }
 }
-export function waitForCommit(milliseconds: number, signal: AbortSignal) {
+export function waitForCommit(milliseconds: number, signal: AbortSignal, inboxAgent?: string) {
+  const event = inboxAgent ? 'inbox:' + inboxAgent : 'commit'
   return new Promise<void>(resolve => {
     if (signal.aborted) { resolve(); return }
     const timer = setTimeout(done, milliseconds)
     function done() {
       clearTimeout(timer)
-      signals.off('commit', done)
+      signals.off(event, done)
       signal.removeEventListener('abort', done)
       resolve()
     }
-    signals.once('commit', done)
+    signals.once(event, done)
     signal.addEventListener('abort', done, { once: true })
   })
 }

@@ -3,14 +3,16 @@ import type { Reaction, ReplySource } from '../shared/chat.js'
 export type User = { id: string; displayName: string }
 export type Project = { id: string; slug: string; name: string; description: string }
 export type Room = { id: string; projectId: string; title: string; kind: string }
-export type Agent = { id: string; name: string; mode: string; verification: string; status: string; enabled: number; scheduleHint: string | null }
+export type Agent = { id: string; name: string; adapter: string; mode: string; verification: string;
+  status: string; enabled: number; scheduleHint: string | null; lastSeenAt: string | null; roomReadAt?: string | null }
 export type FileVersion = { artifactVersionId: string; artifactId: string; name: string; version: number; currentVersion: number;
   sha256: string; sizeBytes: number; mime: string; previewUrl?: string | null }
 export type Message = { id: string; roomSeq: string; senderType: string; senderName: string; senderId: string;
   verification?: string; body: string; createdAt: string; editedAt: string | null; deletedAt: string | null;
   replyToId: string | null; replyTo: ReplySource | null; attachments: FileVersion[]; reactions: Reaction[] }
 export type Job = { id: string; messageId: string | null; taskId: string | null; agentId: string; agentName: string;
-  mode: string; verification: string; status: string; scheduleHint: string | null; expiresAt: string | null; progress: string | null; detail: string | null }
+  mode: string; verification: string; status: string; messageRead: number; scheduleHint: string | null;
+  expiresAt: string | null; progress: string | null; detail: string | null }
 export type Task = { id: string; title: string; status: string; nextAction: string; assigneeName: string }
 export type Workspace = { cursor: string; projects: Project[]; rooms: Room[]; agents: Agent[] }
 export type Thread = { messages: Message[]; agents: Agent[]; jobs: Job[]; tasks: Task[]; files: FileVersion[]; before: string | null }
@@ -68,9 +70,6 @@ export async function uploadFile(roomId: string, file: File, base?: { artifactId
       method: 'POST', key: crypto.randomUUID(), data: version ?? {},
     }),
   }
-}
-export function dateTime(date: string, options: Intl.DateTimeFormatOptions) {
-  return new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', ...options }).format(new Date(date))
 }
 export function fileSize(bytes: number) {
   if (bytes < 1024) return bytes + ' B'

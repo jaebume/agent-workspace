@@ -1,9 +1,10 @@
 # Agent Bridge Protocol v1 (계약)
 
-- 적용 버전은 Agent Workspace v0.3.5입니다.
+- 적용 버전은 Agent Workspace v0.3.12입니다.
 - Bridge 또는 HTTP API 클라이언트를 구현할 때 사용하는 문서입니다.
 - Bridge가 작업실 서버에 HTTPS로 연결해 작업을 받습니다.
 - [DB 마이그레이션](../db/migrations/)과 [SQL 검증](../tests/contracts/schema_smoke.sql)
+- [능동 게시 API](PROACTIVE-AGENT-API.ko.md)와 [소유자 알림 API](owner-notifications.ko.md)
 
 ## 1. 공통 규칙
 
@@ -70,7 +71,7 @@ Bridge                                      NAS
 응답 `200 OK`
 
 ```json
-{ "agentId": "review-agent", "deliveryMode": "scheduled", "serverVersion": "0.3.5", "serverTime": "2026-01-01T00:00:00Z",
+{ "agentId": "review-agent", "deliveryMode": "scheduled", "serverVersion": "0.3.12", "serverTime": "2026-01-01T00:00:00Z",
   "config": { "heartbeatSec": 30, "leaseSec": 120, "inboxWaitMaxSec": 25, "maxUploadMb": 200 } }
 ```
 
@@ -85,7 +86,7 @@ Bridge                                      NAS
     "createdAt": "…", "expiresAt": "…", "summary": "@Research 이 PDF 요약해줘", "inputFileCount": 1 }
 ], "serverTime": "…" }
 ```
-서버 구현 메모: long-poll 대기는 DB를 반복 조회하지 말고, job 생성 트랜잭션 커밋 후 발생하는 프로세스 내 신호(EventEmitter `jobs:{agentId}`)를 기다리되, 2초마다 1회 확인 조회로 보완(S-03 4항, MariaDB에는 LISTEN/NOTIFY가 없음).
+서버는 작업 생성 트랜잭션이 커밋되면 담당 에이전트의 장기 대기 요청을 깨웁니다. 다른 프로세스의 변경과 지연된 재시도를 감지하기 위해 최대 1초마다 다시 조회합니다.
 
 ### 3.3 `POST /jobs/{jobId}/claim`
 

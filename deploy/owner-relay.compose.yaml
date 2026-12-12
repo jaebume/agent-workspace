@@ -1,0 +1,29 @@
+name: agent-workspace-owner-relay
+services:
+  relay:
+    image: agent-workspace-owner-relay:local
+    build:
+      context: ..
+      dockerfile: deploy/owner-relay.Dockerfile
+    environment:
+      AW_WORKSPACE_URL: ${AW_WORKSPACE_URL:?Set the workspace HTTPS origin}
+      AW_OWNER_DISCORD_USER_ID_FILE: /run/relay-input/discord-owner.id
+      AW_OWNER_RELAY_TOKEN_FILE: /run/relay-input/owner-relay.token
+      AW_DISCORD_BOT_TOKEN_FILE: /run/relay-input/discord-bot.token
+      AW_OWNER_RELAY_STATE_FILE: /data/relay/pending.json
+    volumes:
+      - state:/data/relay
+      - type: bind
+        source: ${AW_OWNER_RELAY_INPUT_DIR:?Set the protected relay input directory}
+        target: /run/relay-input
+        read_only: true
+        bind:
+          create_host_path: false
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    restart: unless-stopped
+volumes:
+  state:

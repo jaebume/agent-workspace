@@ -43,14 +43,16 @@ export async function describeMessages<T extends ChatMessage>(page: T[], roomId:
     [principal.type, principal.id, ids]),
   ]) : [[], []]
   const fileApi = principal.type === 'agent' ? '/api/v1/agent/rooms/' + roomId + '/files/' : '/api/v1/files/'
+  const filesByMessage = Map.groupBy(files, item => item.messageId)
+  const reactionsByMessage = Map.groupBy(reactions, item => item.messageId)
   return page.map(({ parentId, parentName, parentBody, parentDeletedAt, addressedToMe, answeredByMe, ...message }) => ({
     ...message, roomSeq: message.roomSeq.toString(),
     replyTo: parentId ? { id: parentId, senderName: parentName, body: parentBody, deleted: Boolean(parentDeletedAt) } : null,
     ...(principal.type === 'agent' && { untrusted: true, addressedToMe: Boolean(addressedToMe), answeredByMe: Boolean(answeredByMe) }),
-    attachments: files.filter(file => file.messageId === message.id).map(file => ({
+    attachments: (filesByMessage.get(message.id) ?? []).map(file => ({
       ...fileData(file), previewUrl: isChatImage(file.mime) ? fileApi + file.artifactVersionId + '?preview=1' : null,
     })),
-    reactions: reactions.filter(item => item.messageId === message.id)
+    reactions: (reactionsByMessage.get(message.id) ?? [])
       .map((item): Reaction => ({ emoji: item.emoji, count: Number(item.n), mine: Boolean(item.mine) })),
   }))
 }

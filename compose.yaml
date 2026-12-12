@@ -23,6 +23,7 @@ services:
       APP_PORT: 4173
       PUBLIC_BASE_URL: ${WORKSPACE_ORIGIN:-http://localhost:4173}
       TRUST_PROXY: ${WORKSPACE_TRUST_PROXY:-}
+      AW_OWNER_NOTIFY_AGENT_ID: ${AW_OWNER_NOTIFY_AGENT_ID:-}
       DB_HOST: db
       ARTIFACT_ROOT: /data/artifacts
     ports:

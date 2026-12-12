@@ -123,8 +123,9 @@ async function seed(filename: string) {
   })
   console.log('Seed loaded')
 }
-async function tokenCreate(agent: string, codeFile: string, target: string, lifetime: string) {
+async function tokenCreate(agent: string, codeFile: string, target: string, lifetime: string, relay = false) {
   const grant = parse(agentId, agent)
+  if (relay && grant !== env.AW_OWNER_NOTIFY_AGENT_ID) throw Error('Agent is not configured as the owner notification relay')
   const days = parse(z.coerce.number().int().min(1).max(365), lifetime ?? '90')
   await outputFile(target, async handle => {
     await transaction(async db => {
@@ -134,9 +135,10 @@ async function tokenCreate(agent: string, codeFile: string, target: string, life
       }
       const token = 'aw_' + grant + '_' + issue()
       const credentialId = id()
-      await write(db, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,expires_at)
-        VALUES (?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL ? DAY)`,
-      [credentialId, grant, ('aw_' + grant).slice(0, 23) + '_' + sha(token).slice(0, 8), sha(token), days])
+      const scopes = relay ? ['agent:owner-notify'] : ['agent:inbox', 'agent:run']
+      await write(db, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL ? DAY)`,
+      [credentialId, grant, ('aw_' + grant).slice(0, 23) + '_' + sha(token).slice(0, 8), sha(token), JSON.stringify(scopes), days])
       await audit(db, 'user', ownerId, 'agent.token_issue', 'allowed', credentialId)
       await handle.writeFile(token + '\n')
       await handle.sync()
@@ -163,7 +165,8 @@ async function enablePost(list: string, codeFile: string) {
     for (const grant of grants) {
       if (!(await first(db, "SELECT id FROM agents WHERE id=? AND owner_user_id=? AND enabled=1 AND delivery_mode<>'manual' FOR UPDATE", [grant, ownerId]))) throw Error('Agent unavailable')
       const credentials = await db.query<{ id: string; scopes: string[] }[]>(`SELECT id,scopes FROM agent_credentials
-        WHERE agent_id=? AND revoked_at IS NULL AND expires_at>UTC_TIMESTAMP(6) FOR UPDATE`, [grant])
+        WHERE agent_id=? AND revoked_at IS NULL AND expires_at>UTC_TIMESTAMP(6)
+        AND NOT JSON_CONTAINS(scopes,'"agent:owner-notify"') FOR UPDATE`, [grant])
       if (!credentials.length) throw Error('No active credential')
       for (const credential of credentials) {
         const previousScopes = [...credential.scopes]
@@ -184,12 +187,13 @@ try {
     case 'bootstrap': await bootstrap(a, b, c, d); break
     case 'seed': await seed(a); break
     case 'token-issue': await tokenCreate(a, b, c, d); break
+    case 'notify-token-issue': await tokenCreate(a, b, c, d, true); break
     case 'token-revoke': await tokenRevoke(a, b); break
     case 'post-enable': await enablePost(a, b); break
     case 'vapid':
       await outputFile(a, async handle => { await handle.writeFile(JSON.stringify(generateVAPIDKeys(), null, 2)) })
       break
-    default: throw Error('Commands: migrate, bootstrap, seed, token-issue, token-revoke, post-enable, vapid')
+    default: throw Error('Commands: migrate, bootstrap, seed, token-issue, notify-token-issue, token-revoke, post-enable, vapid')
   }
 } catch (error) {
   const err = error as Error & { code?: string }

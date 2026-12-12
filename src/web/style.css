@@ -81,7 +81,9 @@ small { font-size: 11px; }
 .message.system .message-content { background: #1c293c; border: 1px solid #31435b; border-radius: 9px; padding: 7px 10px; }
 .message.system .avatar { background: #40506b; }
 .message-content { flex: 1; min-width: 0; }
-.message-meta { display: flex; align-items: center; gap: 8px; min-height: 25px; margin-bottom: 4px; }
+.message-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 25px; margin-bottom: 4px; }
+.message-meta strong, .agent .grow strong, .agent-handle { overflow-wrap: anywhere; }
+.agent-handle { color: var(--muted); font-size: 11px; }
 .message-meta time { color: var(--subtle); font-size: 11px; white-space: nowrap; }
 .message:focus { outline: 2px solid var(--accent); outline-offset: 5px; border-radius: 6px; }
 .message-actions { display: flex; gap: 3px; margin-left: auto; }
@@ -107,6 +109,7 @@ small { font-size: 11px; }
   font-size: 11px; padding: 2px 6px; font-weight: 650; overflow-wrap: anywhere; }
 .chip.succeeded, .chip.done { color: var(--green); background: #203c37; }
 .chip.queued, .chip.expired, .chip.unknown, .chip.mock, .chip.cancel_requested { color: var(--gold); background: #433827; }
+.chip.acknowledged { color: var(--accent); }
 .chip.failed { color: var(--red); background: #452c38; }
 .text-button { font-size: 11px; color: var(--accent); padding: 3px 4px; border-radius: 5px; }
 .file-card { display: flex; align-items: center; gap: 10px; max-width: 600px; min-width: 0; padding: 10px 11px;
@@ -126,7 +129,10 @@ small { font-size: 11px; }
 .compose-actions, .compose-reply { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .compose-actions button:not(.primary) { min-height: 36px; border-radius: 7px; padding: 4px 7px; color: #aebed4; font-size: 12px; }
 .compose-actions .send { margin-left: auto; }
-.compose-reply { padding-left: 7px; font-size: 12px; color: var(--muted); }
+.compose-reply { flex-wrap: wrap; padding-left: 7px; font-size: 12px; color: var(--muted); }
+.compose-reply > span { overflow-wrap: anywhere; }
+.comment-only:not([hidden]) { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
+.comment-only input { margin: 0; }
 .selections { display: flex; gap: 4px; flex-wrap: wrap; padding: 3px; }
 .selection { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
 .primary, .outline { display: inline-flex; align-items: center; justify-content: center; gap: 7px;
@@ -150,6 +156,10 @@ small { font-size: 11px; }
 .status.online { color: var(--green); }
 .status.busy, .status.scheduled { color: var(--gold); }
 .inspector-section { border-top: 1px solid var(--line); margin-top: 19px; padding-top: 14px; }
+.pending-call { width: 100%; text-align: left; padding: 8px; border-radius: 7px; margin-top: 5px; background: var(--card); }
+.pending-agent { display: block; font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+.pending-source { display: block; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pending-more summary { font-size: 12px; color: var(--accent); padding: 8px 0; cursor: pointer; }
 .task-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .task-card, .policy-card { display: flex; width: 100%; text-align: left; justify-content: flex-start; background: var(--card); padding: 11px;
   border: 1px solid var(--line); border-radius: 9px; min-width: 0; }

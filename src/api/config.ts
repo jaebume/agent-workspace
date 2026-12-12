@@ -24,6 +24,7 @@ export const env = z.object({
   APP_CONCURRENCY: integer(2, 10),
   DISCORD_WEBHOOK_URL: z.string().optional(),
   DISCORD_WEBHOOK_URL_FILE: z.string().optional(),
+  AW_OWNER_NOTIFY_AGENT_ID: z.string().regex(/^(?:[a-z][a-z0-9_-]{1,31})?$/).default(''),
   VAPID_PUBLIC_KEY: z.string().optional(),
   VAPID_PRIVATE_KEY: z.string().optional(),
   VAPID_PRIVATE_KEY_FILE: z.string().optional(),

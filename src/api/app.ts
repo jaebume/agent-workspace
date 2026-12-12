@@ -12,6 +12,7 @@ import { aliasHosts, proxyAddresses, publicUrl } from './config.js'
 import { first, pool } from './db.js'
 import { ensureStorage, fileRoutes, tempRoot } from './files.js'
 import { notificationRoutes } from './notifications.js'
+import { ownerNotificationRoutes } from './owner-notifications.js'
 import { missing, Problem } from './problem.js'
 import { streamRoutes } from './stream.js'
 import { workspaceRoutes } from './workspace.js'
@@ -79,6 +80,7 @@ export async function buildApp(options: { worker?: boolean; logger?: boolean } =
   fileRoutes(app)
   streamRoutes(app)
   notificationRoutes(app)
+  ownerNotificationRoutes(app)
   const assets = resolve('dist/web')
   if (existsSync(assets)) {
     await app.register(staticFiles, { root: assets, index: false, maxAge: '1h' })

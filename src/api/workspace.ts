@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { user } from './auth.js'
 import { first, id, pool, rows, transaction, write } from './db.js'
-import { addJob, appendMessage, attachable, context, events, getJob, idempotent, permittedAgent, roomFor } from './domain.js'
+import { addJob, appendMessage, attachable, context, events, getJob, idempotent, permittedAgent, replyAgent, replyAuthors, roomFor } from './domain.js'
 import { describeMessages, messageColumns, messageJoins } from './chat.js'
 import type { ChatMessage } from './chat.js'
 import { listFiles } from './files.js'
@@ -12,7 +12,7 @@ const base = '/api/v1'
 const roomInput = strict({ title: text(200), kind: z.enum(['dm', 'project']).default('project'), agentIds: z.array(agentId).max(20).default([]) })
 const messageInput = strict({
   clientMsgId: uuid, body: z.string().trim().max(16000).default(''), replyToId: uuid.optional(),
-  mentionAgentIds: z.array(agentId).max(10).default([]), attachments: ids,
+  mentionAgentIds: z.array(agentId).max(10).default([]), attachments: ids, autoCall: z.boolean().default(true),
 })
 const jobStates = z.enum(['todo', 'in_progress', 'review', 'done', 'cancelled'])
 const roomAgents = `SELECT a.id,a.display_name name,a.adapter_type adapter,a.delivery_mode mode,
@@ -23,7 +23,7 @@ const roomAgents = `SELECT a.id,a.display_name name,a.adapter_type adapter,a.del
            AND r.lease_expires_at>UTC_TIMESTAMP(6)) THEN 'busy'
        WHEN a.delivery_mode='scheduled' THEN 'scheduled'
        WHEN a.last_seen_at>=UTC_TIMESTAMP(6)-INTERVAL 90 SECOND THEN 'online'
-       ELSE 'offline' END status FROM agents a`
+       ELSE 'offline' END status`
 const taskColumns = `t.id,t.title,t.status,t.assignee_id assigneeId,
   COALESCE(a.display_name,u.display_name) assigneeName,t.next_action nextAction`
 
@@ -36,7 +36,7 @@ export function workspaceRoutes(app: FastifyInstance) {
       rows(pool, `SELECT r.id,r.project_id projectId,r.title,r.kind FROM rooms r JOIN projects p ON p.id=r.project_id
         JOIN room_members m ON m.room_id=r.id WHERE r.archived_at IS NULL AND p.archived_at IS NULL
         AND m.principal_type='user' AND m.principal_id=? ORDER BY r.created_at`, [principal.id]),
-      rows(pool, roomAgents + ' WHERE a.owner_user_id=? ORDER BY a.created_at', [principal.id]),
+      rows(pool, roomAgents + ' FROM agents a WHERE a.owner_user_id=? ORDER BY a.created_at', [principal.id]),
     ])
     return { cursor, projects, rooms, agents }
   })
@@ -86,27 +86,39 @@ export function workspaceRoutes(app: FastifyInstance) {
   app.get(base + '/rooms/:roomId/messages', async (req, reply) => {
     const principal = await user(req, reply)
     const room = await roomFor(pool, principal, param(req, 'roomId'))
-    const { before } = parse(strict({ before: z.string().regex(/^\d{1,19}$/).optional() }), req.query)
+    const { before, view } = parse(strict({
+      before: z.string().regex(/^\d{1,19}$/).optional(), view: z.literal('history').optional(),
+    }), req.query)
+    if (view && !before) throw new Problem(400, 'invalid_request', 'before')
     const messages = await rows<ChatMessage>(pool, `
       SELECT ${messageColumns} FROM messages m ${messageJoins}
       WHERE m.room_id=? AND (? IS NULL OR m.room_seq<?) ORDER BY m.room_seq DESC LIMIT 101`,
     [room.id, before ?? null, before ?? null])
     const page = messages.slice(0, 100).reverse()
+    const nextBefore = messages.length > 100 ? page[0].roomSeq.toString() : null
+    // Older pages only extend the timeline. Keep the original full response for existing clients.
+    if (view === 'history') return { messages: await describeMessages(page, room.id, principal), before: nextBefore }
     const [visible, jobs, agents, tasks, files] = await Promise.all([
       describeMessages(page, room.id, principal),
       rows(pool, `SELECT j.id,j.source_message_id messageId,j.task_id taskId,j.status,
         IF(a.delivery_mode='manual',NULL,j.expires_at) expiresAt,j.assignee_agent_id agentId,a.display_name agentName,
         a.delivery_mode mode,a.schedule_hint scheduleHint,a.verification,
+        IF(c.last_read_seq >= source.room_seq,1,0) messageRead,
         (SELECT r.progress FROM job_runs r WHERE r.job_id=j.id ORDER BY r.attempt DESC LIMIT 1) progress,
         (SELECT r.finished_detail FROM job_runs r WHERE r.job_id=j.id ORDER BY r.attempt DESC LIMIT 1) detail
-        FROM jobs j JOIN agents a ON a.id=j.assignee_agent_id WHERE j.room_id=? ORDER BY j.created_at DESC LIMIT 100`, [room.id]),
-      rows(pool, roomAgents + " JOIN room_members m ON m.principal_type='agent' AND m.principal_id=a.id WHERE m.room_id=? ORDER BY m.joined_at", [room.id]),
+        FROM jobs j JOIN agents a ON a.id=j.assignee_agent_id
+        LEFT JOIN messages source ON source.id=j.source_message_id AND source.room_id=j.room_id
+        LEFT JOIN agent_room_cursors c ON c.room_id=j.room_id AND c.agent_id=j.assignee_agent_id
+        WHERE j.room_id=? ORDER BY j.created_at DESC LIMIT 100`, [room.id]),
+      rows(pool, roomAgents + `,IF(c.last_read_seq>0,c.updated_at,NULL) roomReadAt FROM agents a
+        JOIN room_members m ON m.principal_type='agent' AND m.principal_id=a.id
+        LEFT JOIN agent_room_cursors c ON c.room_id=m.room_id AND c.agent_id=a.id
+        WHERE m.room_id=? ORDER BY m.joined_at`, [room.id]),
       rows(pool, `SELECT ${taskColumns} FROM tasks t LEFT JOIN agents a ON t.assignee_type='agent' AND a.id=t.assignee_id
         LEFT JOIN users u ON t.assignee_type='user' AND u.id=t.assignee_id WHERE t.room_id=? ORDER BY t.created_at DESC`, [room.id]),
       listFiles(room.id),
     ])
-    return { messages: visible,
-    before: messages.length > 100 ? page[0].roomSeq.toString() : null, agents, jobs, tasks, files }
+    return { messages: visible, before: nextBefore, agents, jobs, tasks, files }
   })
   app.post(base + '/rooms/:roomId/messages', async (req, reply) => {
     const principal = await user(req, reply)
@@ -122,13 +134,17 @@ export function workspaceRoutes(app: FastifyInstance) {
         if (previous.room_id !== room.id) throw new Problem(409, 'client_id_collision')
         return { status: 200, body: { id: previous.id, roomSeq: previous.room_seq.toString() } }
       }
-      if (input.replyToId && !(await first(db, 'SELECT id FROM messages WHERE id=? AND room_id=?', [input.replyToId, room.id]))) throw missing()
+      const authors = input.replyToId ? await replyAuthors(db, room.id, input.replyToId) : undefined
       await attachable(db, room.id, input.attachments)
       const message = await appendMessage(db, { roomId, sender: principal, body: input.body, files: input.attachments,
         replyTo: input.replyToId, clientId: input.clientMsgId })
       const changed = [{ type: 'message.created', id: message.id }]
-      for (const targetId of unique(input.mentionAgentIds)) {
-        const target = await permittedAgent(db, roomId, targetId)
+      const targets = await Promise.all(unique(input.mentionAgentIds).map(target => permittedAgent(db, roomId, target)))
+      if (input.autoCall && !targets.length && authors) {
+        const target = await replyAgent(db, room.id, principal, authors)
+        if (target) targets.push(target)
+      }
+      for (const target of targets) {
         await write(db, 'INSERT INTO message_mentions VALUES (?,?)', [message.id, target.id])
         changed.push(await addJob(db, room, principal, target, input.body || '첨부 파일을 검토해 주세요.', input.attachments, { messageId: message.id }))
       }

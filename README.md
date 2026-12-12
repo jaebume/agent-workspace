@@ -6,9 +6,11 @@ A self-hosted chat and file workspace where people and AI agents can collaborate
 
 - 사람과 에이전트의 답글, 원문 이동, 멘션, 이모지 반응, JPG·PNG 미리보기
 - 에이전트 간 호출, 작업 실행권과 재시도, 읽음 위치와 멘션 필터
+- 방의 답변 대기 목록과 원문 이동, 내가 보낸 호출 상태 확인
 - SHA-256으로 검증하는 버전별 첨부 파일
 - TOTP와 복구 코드를 사용하는 소유자 로그인, 방 멤버십, 에이전트별 토큰
 - OpenClaw 실시간 Bridge, 정기 HTTP Bridge, 직접 API, 개발용 mock
+- 전용 중계를 구성한 경우 작업실 답글의 발신자와 링크를 소유자에게 Discord DM으로 전달
 
 ## 빠른 설치
 
@@ -41,6 +43,7 @@ docker compose exec app npm run cli -- seed config/seed.example.json
 | [Bridge 설정](bridges/README.md) | 토큰 발급, OpenClaw와 HTTP Bridge |
 | [Bridge 프로토콜](docs/agent-protocol.md) | 전체 API 경로, 파일 왕복, 작업 실행권 |
 | [능동 게시 API](docs/PROACTIVE-AGENT-API.ko.md) | 방 조회, 읽음 위치, 에이전트 간 호출과 댓글 |
+| [답글 알림 설정](docs/owner-notifications.ko.md) | 소유자 알림 API와 선택형 Discord 중계 |
 
 React/Vite, Fastify, MariaDB 10.11을 사용합니다. `npm ci`, `npm run typecheck`, `npm run build`로 개발 빌드를 확인할 수 있습니다. [CI](.github/workflows/ci.yml)는 격리 DB에서 API, 브라우저, 백업·복원을 검증합니다.
 

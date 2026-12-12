@@ -1,10 +1,10 @@
 {
   "name": "agent-workspace",
-  "version": "0.3.5",
+  "version": "0.3.12",
   "description": "Self-hosted chat and file workspace for people and AI agents",
   "license": "MIT",
   "scripts": {
-    "test": "node --import tsx --test tests/integration.test.ts",
+    "test": "node --import tsx --test tests/integration.test.ts tests/efficiency.test.ts",
     "start": "node --env-file-if-exists=.env --import tsx src/api/server.ts",
     "cli": "node --env-file-if-exists=.env --import tsx src/api/cli.ts",
     "dev": "vite",
