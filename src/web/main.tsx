@@ -1,0 +1,645 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { Asterisk, AtSign, Bell, Check, CircleHelp, ClipboardList, Download, FilePlus2, Files,
+  Hash, LayoutDashboard, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Paperclip, Pencil, Plus, Reply, Send, Smile, Trash2, UsersRound, WifiOff, X } from 'lucide-react'
+import { chatEmoji } from '../shared/chat.js'
+import type { ChatEmoji } from '../shared/chat.js'
+import { api, ApiError, authenticate, dateTime, fileSize, uploadFile } from './api.js'
+import type { Agent, FileVersion, Job, Message, Task, Thread, User, Workspace } from './api.js'
+import './style.css'
+
+const agentStates: Record<string, string> = { online: '온라인', offline: '오프라인', busy: '실행 중',
+  unverified: '미검증', scheduled: '정기 확인', manual: '수동 전달', disabled: '중지' }
+const modes: Record<string, string> = { realtime: '실시간', scheduled: '정기', manual: '수동' }
+const jobs: Record<string, string> = { queued: '대기', running: '실행 중', succeeded: '답변 완료', failed: '실패',
+  cancel_requested: '취소 요청', cancelled: '취소됨', expired: '기한 만료', unknown: '확인 필요' }
+const statuses: Record<string, string> = { todo: '할 일', in_progress: '진행 중', review: '검토 중', done: '완료', cancelled: '취소됨' }
+const time = (value: string) => dateTime(value, { hour: '2-digit', minute: '2-digit', hour12: false })
+const stamp = (value: string) => dateTime(value, { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
+const day = (value: string) => dateTime(value, { year: 'numeric', month: 'long', day: 'numeric' })
+const errorText = (error: unknown) => error instanceof Error ? error.message : '요청을 처리하지 못했습니다.'
+function tone(value: string) {
+  let sum = 0
+  for (const char of value) sum += char.codePointAt(0) ?? 0
+  return 'tone-' + sum % 5
+}
+function Brand() {
+  return <div className="brand"><div className="brand-mark"><Asterisk size={25} strokeWidth={2.3}/></div>
+    <div><strong>Agent Workspace</strong><div className="secondary">개인 AI 작업실</div></div></div>
+}
+function Empty({ children }: { children: ReactNode }) {
+  return <div className="empty">{children}</div>
+}
+function Avatar({ name, identity = name }: { name: string; identity?: string }) {
+  return <span className={'avatar ' + tone(identity)} aria-hidden="true">{Array.from(name)[0] ?? '?'}</span>
+}
+function Modal({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => { element.close() }
+  }, [])
+  return <dialog ref={dialog} onCancel={event => { event.preventDefault(); close() }} aria-labelledby="dialog-title">
+    <div className="modal-head"><h2 id="dialog-title">{title}</h2>
+      <button className="icon" aria-label="닫기" onClick={close}><X size={18}/></button></div>{children}</dialog>
+}
+function Form({ onSubmit, submit, children }: { onSubmit: (data: FormData) => Promise<void>; submit: string; children: ReactNode }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function handle(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    setBusy(true); setError('')
+    try { await onSubmit(data) } catch (error) { setError(errorText(error)) } finally { setBusy(false) }
+  }
+  return <form onSubmit={handle}>{children}{error && <p className="error" role="alert">{error}</p>}
+    <div className="form-action"><button className="primary" disabled={busy} type="submit">{busy ? '처리 중…' : submit}</button></div></form>
+}
+function Field({ name, label, ...props }: { name: string; label: string } & React.ComponentPropsWithoutRef<'input'>) {
+  return <label className="field"><span>{label}</span><input name={name} {...props}/></label>
+}
+function FileCard({ file, versions = [], revise, attach }: { file: FileVersion; versions?: FileVersion[];
+  revise?: (file: FileVersion) => void; attach?: (file: FileVersion) => void }) {
+  const [picked, setPicked] = useState(file.artifactVersionId)
+  const current = versions.find(version => version.artifactVersionId === picked) ?? file
+  return <div className="file-card">
+    <span className="file-icon"><Files size={19}/></span>
+    <div className="file-name"><strong>{current.name}</strong><span>{fileSize(current.sizeBytes)} · SHA {current.sha256.slice(0, 8)}</span></div>
+    {versions.length > 1 ? <select aria-label={file.name + ' 버전'} value={current.artifactVersionId}
+      onChange={event => setPicked(event.target.value)}>{versions.map(version =>
+      <option key={version.artifactVersionId} value={version.artifactVersionId}>v{version.version}</option>)}</select> : <span className="version">v{current.version}</span>}
+    <div className="file-actions">
+      {attach && <button className="icon" title="채팅에 첨부" aria-label={current.name + ' 채팅에 첨부'} onClick={() => attach(current)}><Paperclip size={16}/></button>}
+      {revise && <button className="icon" title="수정본 올리기" aria-label={current.name + ' 수정본 올리기'} onClick={() => revise(current)}><FilePlus2 size={16}/></button>}
+      <a className="icon" title="파일 받기" aria-label={current.name + ' 다운로드'} href={'/api/v1/files/' + current.artifactVersionId}><Download size={16}/></a>
+    </div>
+  </div>
+}
+function ImagePreview({ file, expand }: { file: FileVersion; expand: () => void }) {
+  const [failed, setFailed] = useState(false)
+  if (!file.previewUrl || failed) return null
+  if (file.sizeBytes > 4 * 1024 ** 2) return <button className="outline image-open" type="button" onClick={expand}>이미지 보기</button>
+  return <button className="image-thumb" type="button" onClick={expand} aria-label={file.name + ' 크게 보기'}>
+    <img src={file.previewUrl} alt={file.name} loading="lazy" decoding="async" onError={() => setFailed(true)}/>
+  </button>
+}
+function AgentList({ agents }: { agents: Agent[] }) {
+  if (!agents.length) return <p className="secondary">참여 에이전트가 없습니다.</p>
+  return <div className="agent-list">{agents.map(agent =>
+    <div className="agent" key={agent.id}><Avatar name={agent.name} identity={agent.id}/><div className="grow">
+      <strong>{agent.name}</strong> {agent.verification === 'mock' && <span className="chip mock">mock</span>}
+      <div className="secondary">{modes[agent.mode]}{agent.scheduleHint && ' · 다음 확인 ' + agent.scheduleHint}</div>
+    </div><span className={'status ' + agent.status}><i/>{agentStates[agent.status]}</span></div>)}</div>
+}
+function JobRow({ job, cancel, manual, retry }: { job: Job; cancel: (id: string) => void; manual: (job: Job) => void; retry?: () => void }) {
+  const active = ['queued', 'running'].includes(job.status)
+  return <div className="job"><span className={'chip ' + job.status}>{job.agentName} · {jobs[job.status]}{job.verification === 'mock' && ' · mock'}</span>
+    {job.mode === 'scheduled' && job.status === 'queued' && <span>{job.scheduleHint ? '다음 확인 ' + job.scheduleHint : '정기 확인'}{job.expiresAt && ' · 기한 ' + stamp(job.expiresAt)}</span>}
+    {job.progress && job.status === 'running' && <span>{job.progress}</span>}
+    {job.detail === 'runtime_cancel_unsupported' && <span>런타임 종료 미확인</span>}
+    {job.mode === 'manual' && job.status === 'queued' && <button className="text-button" onClick={() => manual(job)}>수동 전달</button>}
+    {job.status === 'expired' && retry && <button className="text-button" onClick={retry}>다시 요청</button>}
+    {active && <button className="text-button" onClick={() => cancel(job.id)}>취소</button>}
+  </div>
+}
+function TaskCard({ task, edit }: { task: Task; edit: () => void }) {
+  return <button className="task-card" onClick={edit}>
+    <div className="task-top"><span>{task.assigneeName}</span><span className={'chip ' + task.status}>{statuses[task.status]}</span></div>
+    <strong>{task.title}</strong>{task.nextAction && <div className="next-action"><span>다음 할 일</span>{task.nextAction}</div>}
+  </button>
+}
+function Login({ ready, enter }: { ready: boolean; enter: (user: User) => void }) {
+  return <main className="login"><div className="login-panel"><Brand/><h1>로그인</h1>
+    {ready ? <Form submit="작업실 열기" onSubmit={async data => {
+      const user = await authenticate('login', Object.fromEntries(data))
+      if (user) enter(user)
+    }}><Field label="계정" name="login" autoComplete="username" required/>
+      <Field label="비밀번호" name="password" type="password" autoComplete="current-password" required/>
+      <Field label="인증 코드를 입력하세요" name="code" autoComplete="one-time-code" placeholder="6자리 TOTP 또는 복구 코드" required/>
+      <p className="hint"><LockKeyhole size={14}/> 인증 앱 또는 1회용 복구 코드가 필요합니다.</p></Form> : <p className="secondary">연결 확인 중…</p>}
+  </div></main>
+}
+type WindowName = 'project' | 'room' | 'members' | 'task' | 'manual' | 'notifications' | 'policy' | 'version' | 'source' | 'image' | 'edit' | 'delete'
+type DialogState = { type: WindowName; job?: Job; task?: Task; file?: FileVersion; projectId?: string; message?: Message }
+const titles: Record<WindowName, string> = {
+  project: '프로젝트 만들기', room: '방 만들기', members: '참여 에이전트', task: '작업 카드',
+  manual: '수동 전달', notifications: '알림 설정', policy: '실행 정책', version: '수정본 올리기',
+  source: '답글 원문', image: '이미지 미리보기', edit: '글 수정', delete: '글 삭제',
+}
+function MemberFields({ list, selected = [] }: { list: Agent[]; selected?: string[] }) {
+  return <fieldset className="choices"><legend>에이전트</legend>{list.length ? list.map(agent =>
+    <label key={agent.id}><input type="checkbox" name="agents" value={agent.id} defaultChecked={selected.includes(agent.id)}/>
+      <span>{agent.name} · {modes[agent.mode]} {agent.verification === 'mock' && ' · mock'}</span></label>)
+    : <p className="secondary">등록된 에이전트가 없습니다.</p>}</fieldset>
+}
+function Notifications() {
+  const [config, setConfig] = useState<{ publicKey: string | null; discord: boolean }>()
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { void api<typeof config>('/push').then(setConfig, error => setError(errorText(error))) }, [])
+  async function update(enable: boolean) {
+    setBusy(true); setError(''); setMessage('')
+    try {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw Error('이 브라우저에서 푸시 알림을 사용할 수 없습니다.')
+      if (enable && await Notification.requestPermission() !== 'granted') throw Error('브라우저에서 알림 권한을 허용해 주세요.')
+      const registration = await navigator.serviceWorker.register('/sw.js')
+      await navigator.serviceWorker.ready
+      let subscription = await registration.pushManager.getSubscription()
+      if (enable && config?.publicKey) {
+        subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: config.publicKey })
+        const { endpoint, keys } = subscription.toJSON()
+        await api('/push', { method: 'POST', data: { endpoint, keys } })
+        setMessage('이 기기에서 알림을 받습니다.')
+      } else if (!enable) {
+        if (subscription) {
+          await api('/push', { method: 'DELETE', data: { endpoint: subscription.endpoint } })
+          await subscription.unsubscribe()
+        }
+        setMessage('이 기기의 알림을 껐습니다.')
+      }
+    } catch (error) { setError(errorText(error)) } finally { setBusy(false) }
+  }
+  return <><p>답변, 기한 만료, 실행 확인이 필요한 경우에 알립니다. 메시지 본문은 알림에 포함하지 않습니다.</p>
+    <p className="secondary">iPhone과 iPad에서는 홈 화면에 작업실을 추가한 뒤 알림을 켤 수 있습니다.</p>
+    {config && !config.publicKey && <p className="secondary">서버의 Web Push 설정을 확인해 주세요.</p>}
+    {config?.discord && <p className="secondary">Discord 알림이 설정되어 있습니다.</p>}
+    {config?.publicKey && <div className="inline-actions"><button className="primary" disabled={busy} onClick={() => void update(true)}>알림 켜기</button>
+      <button className="outline" disabled={busy} onClick={() => void update(false)}>알림 끄기</button></div>}
+    {message && <p role="status">{message}</p>}{error && <p className="error" role="alert">{error}</p>}</>
+}
+function WorkspaceView({ account, logout }: { account: User; logout: () => void }) {
+  const [workspace, setWorkspace] = useState<Workspace>()
+  const [roomId, setRoomId] = useState(() => new URLSearchParams(location.search).get('room') ?? '')
+  const [tab, setTab] = useState('chat')
+  const [thread, setThread] = useState<Thread>()
+  const [earlier, setEarlier] = useState<{ messages: Message[]; before: string | null }>()
+  const [drawer, setDrawer] = useState<'nav' | 'info' | null>(null)
+  const [dialog, setDialog] = useState<DialogState>()
+  const [online, setOnline] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [draft, setDraft] = useState('')
+  const [mentions, setMentions] = useState<string[]>([])
+  const [attached, setAttached] = useState<FileVersion[]>([])
+  const [replyTo, setReplyTo] = useState<Message>()
+  const [showMention, setShowMention] = useState(false)
+  const [showEmoji, setShowEmoji] = useState(false)
+  const [reactionPicker, setReactionPicker] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  const cursor = useRef<string | undefined>(undefined)
+  const messageKey = useRef<string | undefined>(undefined)
+  const pickFiles = useRef<HTMLInputElement>(null)
+  const scroll = useRef<HTMLDivElement>(null)
+  const stick = useRef(true)
+  const composer = useRef<HTMLTextAreaElement>(null)
+  const latestRoom = useRef(roomId)
+  const earlierMessages = useRef(earlier?.messages)
+  earlierMessages.current = earlier?.messages
+  latestRoom.current = roomId
+  const room = workspace?.rooms.find(room => room.id === roomId)
+  const project = workspace?.projects.find(project => project.id === room?.projectId)
+  const report = useCallback((error: unknown) => {
+    if (error instanceof ApiError && error.status === 401) { logout(); return }
+    setError(errorText(error))
+  }, [logout])
+  const refreshOlderMessage = useCallback(async (forRoom: string, id: string) => {
+    if (!earlierMessages.current?.some(message => message.id === id || message.replyToId === id)) return
+    const message = await api<Message>('/rooms/' + forRoom + '/messages/' + id)
+    if (latestRoom.current !== forRoom) return
+    setEarlier(page => page && ({ ...page, messages: page.messages.map(item => item.id === id ? message
+      : item.replyToId === id ? { ...item, replyTo: { id, senderName: message.senderName, body: message.body.slice(0, 160), deleted: Boolean(message.deletedAt) } }
+        : item) }))
+  }, [])
+  const loadWorkspace = useCallback(async () => {
+    const result = await api<Workspace>('/workspace')
+    cursor.current ??= result.cursor
+    setWorkspace(result)
+    setRoomId(active => result.rooms.some(room => room.id === active) ? active : result.rooms[0]?.id ?? '')
+  }, [])
+  const loadRoom = useCallback(async (id: string, signal?: AbortSignal) => {
+    if (!id) return
+    const result = await api<Thread>('/rooms/' + id + '/messages', { signal })
+    if (latestRoom.current === id) setThread(result)
+  }, [])
+  useEffect(() => { void loadWorkspace().catch(report) }, [loadWorkspace, report])
+  useEffect(() => {
+    const controller = new AbortController()
+    setThread(undefined); setEarlier(undefined); setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined)
+    setShowEmoji(false); setReactionPicker(undefined)
+    setShowMention(false); messageKey.current = undefined; stick.current = true
+    void loadRoom(roomId, controller.signal).catch(error => { if (!controller.signal.aborted) report(error) })
+    return () => controller.abort()
+  }, [roomId, loadRoom, report])
+  const mounted = !!workspace
+  useEffect(() => {
+    if (!mounted) return
+    let source: EventSource | undefined
+    let scheduled: ReturnType<typeof setTimeout> | undefined
+    const refresh = () => {
+      clearTimeout(scheduled)
+      scheduled = setTimeout(() => void loadRoom(latestRoom.current).catch(report), 45)
+    }
+    const connect = () => {
+      source?.close()
+      source = new EventSource('/api/v1/events?after=' + (cursor.current ?? '0'))
+      source.onopen = () => { setOnline(true); refresh() }
+      source.onerror = () => setOnline(false)
+      source.onmessage = event => {
+        cursor.current = event.lastEventId
+        const data = JSON.parse(event.data) as { roomId: string; type: string; subjectId: string }
+        if (data.type === 'room.updated') void loadWorkspace().catch(report)
+        if (data.roomId === latestRoom.current && data.type === 'message.updated') {
+          void refreshOlderMessage(data.roomId, data.subjectId).catch(report)
+        }
+        if (data.roomId === latestRoom.current) refresh()
+      }
+      source.addEventListener('resync', event => {
+        cursor.current = (event as MessageEvent).lastEventId
+        void loadWorkspace().catch(report); refresh()
+      })
+    }
+    const wake = () => { if (document.visibilityState === 'visible') connect() }
+    const poll = setInterval(() => {
+      if (document.visibilityState === 'visible') { refresh(); void loadWorkspace().catch(report) }
+    }, 20000)
+    connect()
+    document.addEventListener('visibilitychange', wake)
+    return () => {
+      source?.close(); clearTimeout(scheduled); clearInterval(poll); document.removeEventListener('visibilitychange', wake)
+    }
+  }, [mounted, loadRoom, loadWorkspace, refreshOlderMessage, report])
+  useEffect(() => {
+    if (tab === 'chat' && scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight
+  }, [thread, tab])
+  function selectRoom(id: string) {
+    setRoomId(id); setTab('chat'); setDrawer(null)
+    const url = new URL(location.href); url.searchParams.set('room', id); history.replaceState(null, '', url)
+  }
+  async function addFiles(files: File[]) {
+    const forRoom = roomId
+    setBusy(true); setError('')
+    try {
+      for (const file of files) {
+        const request = await uploadFile(forRoom, file)
+        const uploaded = await request.finalize()
+        if (latestRoom.current === forRoom) setAttached(list => [...list, uploaded].slice(0, 20))
+      }
+      await loadRoom(forRoom)
+    } catch (error) { report(error) } finally { setBusy(false) }
+  }
+  async function send(event: FormEvent) {
+    event.preventDefault()
+    if ((!draft.trim() && !attached.length) || busy) return
+    setBusy(true); setError('')
+    messageKey.current ??= crypto.randomUUID()
+    try {
+      await api('/rooms/' + roomId + '/messages', { method: 'POST', data: {
+        clientMsgId: messageKey.current, body: draft, mentionAgentIds: mentions,
+        attachments: attached.map(file => file.artifactVersionId), replyToId: replyTo?.id,
+      } })
+      if (roomId === latestRoom.current) {
+        setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined); messageKey.current = undefined; stick.current = true
+      }
+      await loadRoom(roomId)
+    } catch (error) { report(error) } finally { setBusy(false) }
+  }
+  async function older() {
+    const before = earlier?.before ?? (earlier ? null : thread?.before)
+    if (!before) return
+    const previousHeight = scroll.current?.scrollHeight ?? 0
+    try {
+      const page = await api<Thread>('/rooms/' + roomId + '/messages?before=' + before)
+      if (latestRoom.current !== roomId) return
+      stick.current = false
+      setEarlier(previous => ({ before: page.before, messages: [...page.messages, ...previous?.messages ?? []] }))
+      requestAnimationFrame(() => { if (scroll.current) scroll.current.scrollTop += scroll.current.scrollHeight - previousHeight })
+    } catch (error) { report(error) }
+  }
+  function retry(message: Message, job: Job) {
+    setDraft(message.body); setMentions([job.agentId]); setAttached(message.attachments); setReplyTo(message)
+    messageKey.current = undefined; setTab('chat'); composer.current?.focus()
+  }
+  async function openSource(id: string) {
+    const anchor = document.getElementById('chat-message-' + id)
+    if (anchor) {
+      stick.current = false
+      anchor.focus({ preventScroll: true })
+      anchor.scrollIntoView({ block: 'center' })
+      return
+    }
+    const forRoom = roomId
+    try {
+      const message = await api<Message>('/rooms/' + forRoom + '/messages/' + id)
+      if (latestRoom.current === forRoom) setDialog({ type: 'source', message })
+    } catch (error) { report(error) }
+  }
+  function insertEmoji(emoji: ChatEmoji) {
+    const input = composer.current
+    if (!input) return
+    const { selectionStart: start, selectionEnd: end } = input
+    const value = draft.slice(0, start) + emoji + draft.slice(end)
+    if (value.length > 16000) return
+    setDraft(value); setShowEmoji(false); messageKey.current = undefined
+    input.focus()
+    requestAnimationFrame(() => input.setSelectionRange(start + emoji.length, start + emoji.length))
+  }
+  async function reactTo(message: Message, emoji: ChatEmoji) {
+    const forRoom = roomId
+    const mine = message.reactions.some(reaction => reaction.emoji === emoji && reaction.mine)
+    setReactionPicker(undefined)
+    try {
+      await api('/rooms/' + forRoom + '/messages/' + message.id + '/reactions/' + encodeURIComponent(emoji), { method: mine ? 'DELETE' : 'PUT' })
+      await Promise.all([loadRoom(forRoom), refreshOlderMessage(forRoom, message.id)])
+    } catch (error) { report(error) }
+  }
+  const fileGroups = new Map<string, FileVersion[]>()
+  for (const file of thread?.files ?? []) {
+    const group = fileGroups.get(file.artifactId) ?? []
+    group.push(file)
+    fileGroups.set(file.artifactId, group)
+  }
+  const allMessages = new Map((earlier?.messages ?? []).map(message => [message.id, message]))
+  for (const message of thread?.messages ?? []) allMessages.set(message.id, message)
+  const ordered = Array.from(allMessages.values()).sort((left, right) => BigInt(left.roomSeq) < BigInt(right.roomSeq) ? -1 : 1)
+  const taskEdit = (task: Task) => setDialog({ type: 'task', task })
+  const cancel = (id: string) => void api('/jobs/' + id + '/cancel', { method: 'POST' }).then(() => loadRoom(roomId)).catch(report)
+  const manual = (job: Job) => setDialog({ type: 'manual', job })
+  const close = () => setDialog(undefined)
+  const taskRows = thread?.tasks ?? []
+  return <div className="workspace">
+    {drawer && <button className="scrim" aria-label="패널 닫기" onClick={() => setDrawer(null)}/>}
+    <aside className={'sidebar ' + (drawer === 'nav' ? 'shown' : '')}>
+      <Brand/><nav className="navigation" aria-label="작업실">
+        <button className={'nav-button ' + (tab === 'home' ? 'current' : '')} onClick={() => { setTab('home'); setDrawer(null) }}>
+          <LayoutDashboard size={17}/> 대시보드</button>
+        <div className="nav-heading"><span>프로젝트</span><button aria-label="프로젝트 만들기" className="icon" onClick={() => setDialog({ type: 'project' })}><Plus size={16}/></button></div>
+        {workspace?.projects.map(project => <div className="project-nav" key={project.id}>
+          <div className="project-label"><span>{project.name}</span><button className="icon" aria-label={project.name + '에 방 만들기'}
+            onClick={() => setDialog({ type: 'room', projectId: project.id })}><Plus size={15}/></button></div>
+          {workspace.rooms.filter(room => room.projectId === project.id).map(item =>
+            <button className={'nav-button ' + (item.id === roomId && tab !== 'home' ? 'current' : '')} key={item.id} onClick={() => selectRoom(item.id)}>
+              {item.kind === 'dm' ? <MessageSquare size={16}/> : <Hash size={16}/>}<span>{item.title}</span></button>)}
+        </div>)}
+        <div className="nav-heading"><span>에이전트</span></div>
+        {workspace?.agents.map(item => <div className="nav-agent" key={item.id}>
+          <span className={'status ' + item.status}><i/></span><span>{item.name}</span><small>{modes[item.mode]}{item.verification === 'mock' && ' · mock'}</small>
+        </div>)}
+      </nav>
+      <div className="account"><Avatar name={account.displayName}/><div className="grow"><strong>{account.displayName}</strong>
+      <div className="secondary">작업실 소유자</div></div>
+      <button className="icon" aria-label="알림 설정" onClick={() => setDialog({ type: 'notifications' })}><Bell size={17}/></button>
+      <button className="icon" aria-label="로그아웃" onClick={() => void api('/auth/logout', { method: 'POST' }).then(logout).catch(report)}><LogOut size={17}/></button>
+      </div>
+    </aside>
+    <main className="main">
+      <header className="room-header">
+        <button className="icon mobile" onClick={() => setDrawer('nav')} aria-label="프로젝트 메뉴"><Menu size={21}/></button>
+        <div className="grow"><div className="breadcrumb">{tab !== 'home' && project ? project.name : 'Agent Workspace'}</div>
+          <h1>{tab === 'home' ? '대시보드' : room ? <><Hash size={19}/>{room.title}</> : '개인 작업실'}</h1></div>
+        <button className="policy-button" onClick={() => setDialog({ type: 'policy' })}><LockKeyhole size={14}/><span>검토 전용</span></button>
+        <button className="icon inspector-toggle" aria-label="참여 에이전트 패널" onClick={() => setDrawer('info')}><PanelRight size={21}/></button>
+      </header>
+      {room && tab !== 'home' && <nav className="tabs" aria-label="방 메뉴">
+        {[['chat', '채팅', MessageSquare], ['tasks', '작업', ClipboardList], ['files', '파일', Files]].map(([key, title, Icon]) => {
+          const TabIcon = Icon as typeof Files
+          return <button className={tab === key ? 'active' : ''} key={String(key)} onClick={() => setTab(String(key))}>
+            <TabIcon size={15}/>{String(title)}{key === 'tasks' && taskRows.length > 0 && <small>{taskRows.length}</small>}
+            {key === 'files' && fileGroups.size > 0 && <small>{fileGroups.size}</small>}</button>
+        })}</nav>}
+      {!online && mounted && <div className="banner" role="status"><WifiOff size={15}/> 실시간 연결을 복구하고 있습니다.</div>}
+      {error && <div className="banner error" role="alert">{error}<button className="icon" aria-label="오류 닫기" onClick={() => setError('')}><X size={16}/></button></div>}
+      {notice && <div className="banner" role="status">{notice}<button className="icon" aria-label="알림 닫기" onClick={() => setNotice('')}><X size={16}/></button></div>}
+      <div className="content" ref={scroll} onScroll={event => {
+        const node = event.currentTarget
+        stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100
+      }}>
+        {!workspace && <Empty>작업실을 불러오는 중입니다…</Empty>}
+        {workspace && (tab === 'home' || !room) && <div className="room-list"><div className="section-title">
+          <h2>프로젝트와 방</h2><button className="outline" onClick={() => setDialog({ type: 'project' })}><Plus size={16}/> 프로젝트</button></div>
+          {!workspace.projects.length && <Empty>프로젝트를 만들어 첫 대화를 시작하세요.</Empty>}
+          {workspace.projects.map(item => <section className="overview-project" key={item.id}><div className="section-title">
+            <h3>{item.name}</h3><button className="outline" onClick={() => setDialog({ type: 'room', projectId: item.id })}><Plus size={15}/> 방</button></div>
+            {item.description && <p className="secondary">{item.description}</p>}
+            {workspace.rooms.filter(room => room.projectId === item.id).map(room => <button className="nav-button"
+              key={room.id} onClick={() => selectRoom(room.id)}><Hash size={16}/>{room.title}</button>)}</section>)}</div>}
+        {room && tab !== 'home' && !thread && <Empty>방을 불러오는 중입니다…</Empty>}
+        {room && thread && tab === 'chat' && <>
+          {(earlier ? earlier.before : thread.before) && <button className="outline earlier" onClick={() => void older()}>이전 메시지 불러오기</button>}
+          {!ordered.length && <div className="welcome"><div className="welcome-icon"><Hash size={25}/></div>
+            <h2>{room.title}</h2><p>메시지를 보내거나 @ 호출에서 에이전트를 선택하세요.</p></div>}
+          {ordered.map((message, index) => <div key={message.id}>
+            {(index === 0 || day(ordered[index - 1].createdAt) !== day(message.createdAt)) && <div className="day"><time>{day(message.createdAt)}</time></div>}
+            <article id={'chat-message-' + message.id} tabIndex={-1} className={'message ' + message.senderType}>
+              <Avatar name={message.senderName} identity={message.senderId}/>
+              <div className="message-content"><div className="message-meta"><strong>{message.senderName}</strong>
+                {message.senderType === 'agent' && <span className={'chip ' + (message.verification === 'mock' ? 'mock' : '')}>{message.verification === 'mock' ? 'mock' : '에이전트'}</span>}
+                <time dateTime={message.createdAt}>{time(message.createdAt)}</time>
+                {message.editedAt && !message.deletedAt && <span className="secondary">수정됨</span>}
+                {message.senderType !== 'system' && !message.deletedAt && <div className="message-actions">
+                  <button className="icon" aria-label="이모지 반응 추가" aria-expanded={reactionPicker === message.id}
+                    onClick={() => setReactionPicker(id => id === message.id ? undefined : message.id)}><Smile size={15}/></button>
+                  <button className="icon" aria-label="메시지에 답글" onClick={() => {
+                    messageKey.current = undefined; setReplyTo(message); composer.current?.focus()
+                  }}><Reply size={15}/></button>
+                  {message.senderType === 'user' && message.senderId === account.id && <>
+                    <button className="icon" aria-label="글 수정" onClick={() => setDialog({ type: 'edit', message })}><Pencil size={14}/></button>
+                    <button className="icon" aria-label="글 삭제" onClick={() => setDialog({ type: 'delete', message })}><Trash2 size={14}/></button>
+                  </>}
+                </div>}</div>
+                {message.replyToId && <button type="button" className="quoted" onClick={() => void openSource(message.replyToId!)}>
+                  <strong>{message.replyTo?.senderName ?? '이전 메시지'}</strong>
+                  <span>{message.replyTo?.deleted ? '삭제된 메시지' : message.replyTo?.body || '원문 보기'}</span>
+                </button>}
+                <div className="message-text">{message.deletedAt ? '삭제된 메시지입니다.' : message.body}</div>
+                {message.attachments.map(file => <div key={file.artifactVersionId}>
+                  <ImagePreview file={file} expand={() => setDialog({ type: 'image', file })}/>
+                  <FileCard file={file} versions={fileGroups.get(file.artifactId)}/>
+                </div>)}
+                {(message.reactions.length > 0 || reactionPicker === message.id) && <div className="reaction-list" aria-label="이모지 반응">
+                  {(reactionPicker === message.id ? chatEmoji : message.reactions.map(item => item.emoji)).map(emoji => {
+                    const reaction = message.reactions.find(item => item.emoji === emoji)
+                    return <button key={emoji} type="button" aria-label={emoji + ' 반응'} aria-pressed={Boolean(reaction?.mine)}
+                      onClick={() => void reactTo(message, emoji)}>{emoji}{reaction && <span>{reaction.count}</span>}</button>
+                  })}
+                </div>}
+                {thread.jobs.filter(job => job.messageId === message.id).map(job =>
+                  <JobRow key={job.id} job={job} cancel={cancel} manual={manual} retry={() => retry(message, job)}/>)}</div>
+            </article>
+          </div>)}</>}
+        {room && thread && tab === 'tasks' && <>
+          <div className="section-title"><h2>작업 카드</h2><button className="primary" onClick={() => setDialog({ type: 'task' })}><Plus size={16}/> 새 작업</button></div>
+          {taskRows.length ? <div className="task-grid">{taskRows.map(task => <div key={task.id}>
+            <TaskCard task={task} edit={() => taskEdit(task)}/>
+            {thread.jobs.filter(job => job.taskId === task.id).map(job => <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}
+          </div>)}</div> : <Empty>등록된 작업 카드가 없습니다.</Empty>}</>}
+        {room && thread && tab === 'files' && <>
+          <div className="section-title"><h2>공유 파일</h2><button className="primary" disabled={busy} onClick={() => pickFiles.current?.click()}><Plus size={16}/> 파일 올리기</button></div>
+          {!fileGroups.size && <Empty>이 방에 공유된 파일이 없습니다.</Empty>}
+          <div className="file-list">{Array.from(fileGroups.values(), versions => <FileCard key={versions[0].artifactId}
+            file={versions[0]} versions={versions} revise={file => setDialog({ type: 'version', file })}
+            attach={file => { setAttached(list => Array.from(new Map([...list, file].map(item => [item.artifactVersionId, item])).values()).slice(0, 20)); setTab('chat') }}/>)}</div></>}
+      </div>
+      <input type="file" multiple ref={pickFiles} hidden onChange={event => {
+        const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''
+        if (files.length) void addFiles(files)
+      }}/>
+      {room && tab === 'chat' && <form className="composer" onSubmit={event => void send(event)}>
+        {showEmoji && <div className="emoji-list" aria-label="기본 이모지">
+          {chatEmoji.map(emoji => <button key={emoji} type="button" aria-label={emoji + ' 입력'} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
+        </div>}
+        {showMention && <div className="mention-popover" aria-label="호출할 에이전트">
+          <div className="section-title"><strong>호출할 에이전트</strong><button className="icon" type="button" aria-label="호출 목록 닫기" onClick={() => setShowMention(false)}><X size={15}/></button></div>
+          {!thread?.agents.some(agent => agent.enabled) && <p className="secondary">호출 가능한 에이전트가 없습니다.</p>}
+          {thread?.agents.filter(agent => agent.enabled).map(agent => <button key={agent.id} type="button" className="nav-button" aria-pressed={mentions.includes(agent.id)}
+            onClick={() => {
+              messageKey.current = undefined
+              setMentions(items => items.includes(agent.id) ? items.filter(id => id !== agent.id) : [...items, agent.id])
+            }}><Avatar name={agent.name} identity={agent.id}/><span>{agent.name} · {modes[agent.mode]}{agent.verification === 'mock' && ' · mock'}</span>
+            {mentions.includes(agent.id) && <Check size={15}/>}</button>)}</div>}
+        <div className="compose-box">
+          {replyTo && <div className="compose-reply"><Reply size={15}/><span>{replyTo.senderName}에게 답글</span><button className="icon" type="button"
+            aria-label="답글 취소" onClick={() => { setReplyTo(undefined); messageKey.current = undefined }}><X size={15}/></button></div>}
+          {(mentions.length > 0 || attached.length > 0) && <div className="selections">
+            {mentions.map(id => <button type="button" className="chip selection" key={id} onClick={() => {
+              messageKey.current = undefined; setMentions(values => values.filter(value => value !== id))
+            }}>@{thread?.agents.find(agent => agent.id === id)?.name ?? id}<X size={13}/></button>)}
+            {attached.map(file => <button type="button" className="chip selection" key={file.artifactVersionId}
+              onClick={() => { setAttached(items => items.filter(item => item !== file)); messageKey.current = undefined }}>
+              <Paperclip size={13}/>{file.name}<X size={13}/></button>)}</div>}
+          <textarea ref={composer} aria-label="메시지" value={draft} maxLength={16000} placeholder="메시지를 입력하세요"
+            onChange={event => { setDraft(event.target.value); messageKey.current = undefined }}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+                event.preventDefault(); event.currentTarget.form?.requestSubmit()
+              }
+            }}/>
+          <div className="compose-actions">
+            <button type="button" disabled={busy} onClick={() => pickFiles.current?.click()}><Paperclip size={16}/>첨부</button>
+            <button type="button" aria-expanded={showMention} onClick={() => setShowMention(value => !value)}><AtSign size={16}/>호출</button>
+            <button type="button" aria-expanded={showEmoji} aria-label="이모지 입력" onClick={() => setShowEmoji(value => !value)}><Smile size={16}/></button>
+            <button type="button" onClick={() => setDialog({ type: 'task' })}><Plus size={16}/>작업</button>
+            <button className="primary send" disabled={busy || (!draft.trim() && !attached.length)} type="submit">
+              {busy ? '처리 중' : '전송'}<Send size={16}/></button>
+          </div>
+        </div>
+      </form>}
+    </main>
+    <aside className={'inspector ' + (drawer === 'info' ? 'shown' : '')} aria-label="방 정보">
+      <div className="section-title"><h2><UsersRound size={17}/> 참여 에이전트</h2>
+        {room && <button className="icon" aria-label="참여 에이전트 설정" onClick={() => setDialog({ type: 'members' })}><Plus size={17}/></button>}
+        <button className="icon inspector-toggle" aria-label="방 정보 닫기" onClick={() => setDrawer(null)}><X size={18}/></button></div>
+      <AgentList agents={thread?.agents ?? []}/>
+      <section className="inspector-section"><div className="section-title"><h2><ClipboardList size={16}/> 작업 현황</h2>
+        {room && <button className="text-button" onClick={() => { setTab('tasks'); setDrawer(null) }}>전체 보기</button>}</div>
+        {taskRows.length ? taskRows.slice(0, 4).map(task => <TaskCard key={task.id} task={task} edit={() => taskEdit(task)}/>)
+          : <p className="secondary">등록된 작업이 없습니다.</p>}</section>
+      <button className="policy-card" onClick={() => setDialog({ type: 'policy' })}><CircleHelp size={17}/><span><strong>실행 정책</strong>
+        <span className="secondary">선택한 에이전트에게 검토·작성을 요청합니다.</span></span></button>
+    </aside>
+    {dialog && <Modal title={titles[dialog.type]} close={close}>
+      {dialog.type === 'source' && dialog.message && <div className="source-message">
+        <strong>{dialog.message.senderName}</strong>
+        <div className="message-text">{dialog.message.deletedAt ? '삭제된 메시지입니다.' : dialog.message.body}</div>
+        {dialog.message.attachments.map(file => <FileCard key={file.artifactVersionId} file={file}/>)}
+      </div>}
+      {dialog.type === 'image' && dialog.file && <img className="image-full" src={dialog.file.previewUrl ?? undefined} alt={dialog.file.name}/>}
+      {(dialog.type === 'edit' || dialog.type === 'delete') && dialog.message && <Form
+        submit={dialog.type === 'edit' ? '저장' : '삭제'} onSubmit={async data => {
+          const id = dialog.message!.id
+          await api('/rooms/' + roomId + '/messages/' + id, { method: dialog.type === 'edit' ? 'PATCH' : 'DELETE',
+            key: crypto.randomUUID(), data: dialog.type === 'edit' ? { body: data.get('body') } : undefined })
+          await Promise.all([loadRoom(roomId), refreshOlderMessage(roomId, id)]); close()
+        }}>
+        {dialog.type === 'edit' ? <label className="field"><span>메시지</span>
+          <textarea name="body" required maxLength={16000} defaultValue={dialog.message.body}/></label>
+          : <p>이 글의 본문과 첨부 표시를 채팅에서 삭제합니다.</p>}
+      </Form>}
+      {dialog.type === 'project' && <Form submit="만들기" onSubmit={async data => {
+        await api('/projects', { method: 'POST', data: { name: data.get('name'), slug: data.get('slug'), description: data.get('description') || undefined } })
+        await loadWorkspace(); setTab('home'); close()
+      }}><Field label="프로젝트 이름" name="name" required maxLength={200}/><Field label="주소 식별자" name="slug" required pattern="[a-z0-9][a-z0-9\-]{1,62}" placeholder="예: my-project"/>
+        <Field label="개요" name="description" maxLength={2000}/></Form>}
+      {dialog.type === 'room' && <Form submit="만들기" onSubmit={async data => {
+        const created = await api<{ id: string }>('/projects/' + dialog.projectId + '/rooms', { method: 'POST',
+          data: { title: data.get('title'), kind: data.get('kind'), agentIds: data.getAll('agents') } })
+        await loadWorkspace(); selectRoom(created.id); close()
+      }}><Field label="방 이름" name="title" required maxLength={200}/><label className="field"><span>유형</span><select name="kind">
+        <option value="project">프로젝트 방</option><option value="dm">개인 채팅</option></select></label>
+        <MemberFields list={workspace?.agents.filter(agent => agent.enabled) ?? []}/></Form>}
+      {dialog.type === 'members' && <Form submit="저장" onSubmit={async data => {
+        await api('/rooms/' + roomId + '/members', { method: 'PUT', data: { agentIds: data.getAll('agents') } })
+        await loadRoom(roomId); close()
+      }}><MemberFields list={workspace?.agents ?? []} selected={thread?.agents.map(agent => agent.id)}/></Form>}
+      {dialog.type === 'task' && <Form submit={dialog.task ? '저장' : '작업 만들기'} onSubmit={async data => {
+        const nextAction = String(data.get('nextAction'))
+        const path = '/rooms/' + roomId + '/tasks'
+        if (dialog.task) await api(path + '/' + dialog.task.id, { method: 'PATCH', data: { status: data.get('status'), nextAction } })
+        else await api(path, { method: 'POST', key: crypto.randomUUID(), data: { title: data.get('title'), nextAction,
+          assigneeId: data.get('assignee') || null, attachments: attached.map(file => file.artifactVersionId) } })
+        await loadRoom(roomId); setTab('tasks'); close()
+      }}>{dialog.task ? <><h3>{dialog.task.title}</h3><label className="field"><span>상태</span><select name="status" defaultValue={dialog.task.status}>
+        {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></>
+        : <><Field label="작업 이름" name="title" required maxLength={300}/><label className="field"><span>담당</span><select name="assignee">
+          <option value="">{account.displayName}</option>{thread?.agents.filter(agent => agent.enabled).map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+        </select></label></>}
+        <label className="field"><span>다음 할 일</span><textarea name="nextAction" rows={3} defaultValue={dialog.task?.nextAction ?? ''} maxLength={500}/></label></Form>}
+      {dialog.type === 'manual' && dialog.job && <Form submit="결과 대신 올리기" onSubmit={async data => {
+        const file = data.get('file') as File
+        const attachments = file.size ? [(await (await uploadFile(roomId, file)).finalize()).artifactVersionId] : []
+        await api('/jobs/' + dialog.job!.id + '/manual', { method: 'POST', key: crypto.randomUUID(), data: { body: data.get('result'), attachments } })
+        await loadRoom(roomId); close()
+      }}><p>{dialog.job.agentName}에게 요청을 전달하고 결과를 이 방에 올립니다.</p>
+        <button className="outline" type="button" onClick={() => void api<{ job: { instruction: string }; inputFiles: FileVersion[] }>(
+          '/jobs/' + dialog.job!.id + '/manual').then(async context => {
+          const files = context.inputFiles.map(file => file.name + ' · v' + file.version + ' · SHA ' + file.sha256).join('\n')
+          await navigator.clipboard.writeText(context.job.instruction + (files ? '\n\n참조 파일\n' + files : ''))
+          setNotice('요청문을 복사했습니다.')
+        }).catch(report)}>요청문 복사</button>
+        <label className="field"><span>응답 내용</span><textarea name="result" rows={4} maxLength={16000}/></label><Field label="응답 파일" name="file" type="file"/>
+      </Form>}
+      {dialog.type === 'version' && dialog.file &&
+        <Revision roomId={roomId} file={dialog.file} done={async () => { await loadRoom(roomId); close() }}/>}
+      {dialog.type === 'notifications' && <Notifications/>}
+      {dialog.type === 'policy' && <p>작업실은 모든 에이전트 요청을 읽기 전용으로 표시합니다. 에이전트의 외부 시스템 접근 권한은 실행 환경에서 제한해야 합니다. 에이전트 응답에 포함된 @ 호출은 새 실행을 만들지 않습니다.</p>}
+    </Modal>}
+  </div>
+}
+function Revision({ roomId, file, done }: { roomId: string; file: FileVersion; done: () => Promise<void> }) {
+  const [conflict, setConflict] = useState<{ version: number; file?: FileVersion }>()
+  const staged = useRef<Awaited<ReturnType<typeof uploadFile>> | undefined>(undefined)
+  async function finalize(version: number) {
+    try {
+      await staged.current!.finalize({ artifactId: file.artifactId, baseVersion: version })
+      await done()
+    } catch (error) {
+      if (!(error instanceof ApiError && error.data.currentVersion)) throw error
+      const currentVersion = error.data.currentVersion
+      const current = await api<Thread>('/rooms/' + roomId + '/messages')
+      setConflict({ version: currentVersion, file: current.files.find(item => item.artifactId === file.artifactId && item.version === currentVersion) })
+    }
+  }
+  return <Form submit={conflict ? '최신 v' + conflict.version + ' 기준으로 올리기' : 'v' + file.version + '의 수정본 올리기'}
+    onSubmit={async data => {
+      if (!conflict) staged.current = await uploadFile(roomId, data.get('file') as File)
+      await finalize(conflict?.version ?? file.version)
+    }}><p>{file.name}</p>{conflict ? <p className="error">다른 수정본이 먼저 반영됐습니다. {conflict.file &&
+      <a href={'/api/v1/files/' + conflict.file.artifactVersionId}>최신 v{conflict.version} 받기</a>}</p>
+    : <Field label="수정 파일" name="file" type="file" required/>}</Form>
+}
+function App() {
+  const [account, setAccount] = useState<User | null>(null)
+  const [ready, setReady] = useState(false)
+  const [failure, setFailure] = useState('')
+  const begin = useCallback(() => {
+    setReady(false); setFailure('')
+    void authenticate('bootstrap').then(user => { setAccount(user); setReady(true) }, error => setFailure(errorText(error)))
+  }, [])
+  useEffect(begin, [begin])
+  if (failure) return <main className="login"><div className="login-panel"><Brand/><p className="error" role="alert">{failure}</p>
+    <button className="primary" onClick={begin}>다시 연결</button></div></main>
+  return account ? <WorkspaceView account={account} logout={begin}/> : <Login ready={ready} enter={setAccount}/>
+}
+createRoot(document.getElementById('root')!).render(<App/>)

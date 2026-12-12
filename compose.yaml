@@ -1,0 +1,61 @@
+name: agent-workspace
+services:
+  db:
+    image: mariadb:10.11.19
+    env_file: ./local-secrets/db.env
+    volumes:
+      - database:/var/lib/mysql
+      - ./deploy/compose-db-init.sh:/docker-entrypoint-initdb.d/01-workspace.sh:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  app:
+    image: agent-workspace:local
+    build:
+      context: .
+      target: app
+    env_file: ./local-secrets/app.env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 4173
+      PUBLIC_BASE_URL: ${WORKSPACE_ORIGIN:-http://localhost:4173}
+      TRUST_PROXY: ${WORKSPACE_TRUST_PROXY:-}
+      DB_HOST: db
+      ARTIFACT_ROOT: /data/artifacts
+    ports:
+      - "127.0.0.1:${WORKSPACE_PORT:-4173}:4173"
+    volumes:
+      - artifacts:/data/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4173/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+  migrate:
+    profiles: [setup]
+    image: agent-workspace:local
+    env_file: ./local-secrets/migrate.env
+    environment:
+      DB_HOST: db
+    command: ["node", "--import", "tsx", "src/api/cli.ts", "migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  database:
+  artifacts:

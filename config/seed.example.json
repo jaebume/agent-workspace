@@ -1,0 +1,16 @@
+{
+  "agents": [
+    { "id": "demo-mock", "name": "Demo (mock)", "adapter": "mock", "mode": "realtime" },
+    { "id": "research-agent", "name": "Research", "adapter": "openclaw", "mode": "realtime" },
+    { "id": "review-agent", "name": "Review", "adapter": "http_bridge", "mode": "scheduled" }
+  ],
+  "projects": [
+    {
+      "slug": "demo-workspace",
+      "name": "Demo Workspace",
+      "rooms": [
+        { "title": "General", "agentIds": ["demo-mock", "research-agent", "review-agent"] }
+      ]
+    }
+  ]
+}

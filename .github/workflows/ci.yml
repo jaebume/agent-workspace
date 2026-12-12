@@ -1,0 +1,65 @@
+name: Agent Workspace
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.11.19
+        env:
+          MARIADB_ROOT_PASSWORD: aw-ci-root
+          MARIADB_ROOT_HOST: "%"
+        ports:
+          - "127.0.0.1:43306:3306"
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 43306
+      DB_NAME: agent_workspace_test
+      ARTIFACT_ROOT: data/test-artifacts
+      BACKUP_ROOT: data/test-backups
+      AW_TEST_BROWSER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y mariadb-client
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run typecheck && npm run build
+      - name: Contract SQL and race tests
+        run: |
+          set -eu
+          args=(-h "$DB_HOST" -P "$DB_PORT" --default-character-set=utf8mb4)
+          MYSQL_PWD=aw-ci-root mariadb "${args[@]}" -u root < tests/ci-setup.sql
+          MYSQL_PWD=aw-ci-migrate mariadb "${args[@]}" -u aw_migrate agent_workspace_contract < db/migrations/0001-contract.sql
+          MYSQL_PWD=aw-ci-app mariadb "${args[@]}" -u aw_app agent_workspace_contract < tests/contracts/schema_smoke.sql
+          if output=$(MYSQL_PWD=aw-ci-app mariadb "${args[@]}" -u aw_app agent_workspace_contract -e 'CREATE TABLE must_be_denied (id INT)' 2>&1); then
+            echo 'aw_app unexpectedly has DDL privileges'
+            exit 1
+          fi
+          [[ "$output" == *1142* ]]
+          MYSQL_PWD=aw-ci-migrate MDB="mariadb -h $DB_HOST -P $DB_PORT -u aw_migrate agent_workspace_contract" bash tests/contracts/race_test.sh
+      - name: Migrate using aw_migrate
+        env:
+          DB_USER: aw_migrate
+          DB_PASSWORD: aw-ci-migrate
+        run: npm run cli -- migrate
+      - name: API and browser with aw_app
+        env:
+          DB_USER: aw_app
+          DB_PASSWORD: aw-ci-app
+        run: npm test
+      - name: Backup, verify, and restore into an empty database
+        run: |
+          set -eu
+          DB_USER=aw_backup DB_PASSWORD=aw-ci-backup node deploy/backup.mjs create
+          node deploy/backup.mjs verify
+          backup=$(find data/test-backups -mindepth 1 -maxdepth 1 -type d -name '*Z-*' -printf '%f\n' | sort -r | head -1)
+          DB_USER=aw_migrate DB_PASSWORD=aw-ci-migrate node deploy/backup.mjs restore "$backup" agent_workspace_restore_ci data/restore-ci

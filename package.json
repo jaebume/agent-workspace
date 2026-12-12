@@ -1,0 +1,48 @@
+{
+  "name": "agent-workspace",
+  "version": "0.3.5",
+  "description": "Self-hosted chat and file workspace for people and AI agents",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --import tsx --test tests/integration.test.ts",
+    "start": "node --env-file-if-exists=.env --import tsx src/api/server.ts",
+    "cli": "node --env-file-if-exists=.env --import tsx src/api/cli.ts",
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "bridge:openclaw": "node --env-file-if-exists=.env --import tsx bridges/openclaw/index.ts",
+    "bridge:http": "node --env-file-if-exists=.env --import tsx bridges/http/index.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/helmet": "^13.2.1",
+    "@fastify/static": "^11.0.0",
+    "@node-rs/argon2": "^2.2.2",
+    "fastify": "^5.12.9",
+    "ipaddr.js": "^2.5.0",
+    "lucide-react": "^1.90.0",
+    "mariadb": "^3.5.5",
+    "otpauth": "^9.6.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.15",
+    "uuid": "^14.0.3",
+    "web-push": "^4.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/web-push": "^3.6.4",
+    "@vitejs/plugin-react": "^6.3.1",
+    "playwright": "^1.66.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=24 <25"
+  }
+}

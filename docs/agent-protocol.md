@@ -1,0 +1,225 @@
+# Agent Bridge Protocol v1 (계약)
+
+- 적용 버전은 Agent Workspace v0.3.5입니다.
+- Bridge 또는 HTTP API 클라이언트를 구현할 때 사용하는 문서입니다.
+- Bridge가 작업실 서버에 HTTPS로 연결해 작업을 받습니다.
+- [DB 마이그레이션](../db/migrations/)과 [SQL 검증](../tests/contracts/schema_smoke.sql)
+
+## 1. 공통 규칙
+
+| 항목 | 규칙 |
+|---|---|
+| API Base URL 예시 | `https://workspace.example.com/api/v1/agent` |
+| 인증 | `Authorization: Bearer aw_{agentId}_{random32}` — 서버는 SHA-256 해시로 조회. 토큰에서 agentId를 신뢰하지 않고 DB의 `agent_credentials.agent_id`를 신원으로 사용 |
+| 신원 | 요청 본문에 sender/agentId 필드를 두지 않는다. 있으면 무시하지 말고 400 |
+| 쓰기 요청 | `Idempotency-Key: {uuid}` 필수 (없으면 400). 재시도 시 같은 키 재사용 |
+| run 범위 요청 | `X-Lease-Token: {leaseToken}` 필수. 불일치·만료 시 409 `lease_lost` → Bridge는 즉시 해당 run 작업 중단, 결과 폐기 |
+| 시각 | 모든 만료 판단은 서버 시각. 응답의 `serverTime`을 참고용으로 제공 |
+| 오류 형식 | `application/problem+json` (RFC 9457): `{ "type", "title", "status", "code", "detail" }` |
+| Bridge 식별 | `User-Agent: aw-bridge/{bridgeVersion} ({adapterType})` |
+| 속도 제한 | 에이전트당 분당 120 요청. 초과 시 429 + `Retry-After` |
+
+오류 코드(`code`)
+
+| HTTP | code | Bridge 동작 |
+|---|---|---|
+| 400 | `invalid_request` | 버그. 재시도 금지, 로그 |
+| 401 | `invalid_token` / `token_expired` / `token_revoked` | 중단, 운영자 알림 |
+| 403 | `forbidden_scope` / `not_room_member` | 재시도 금지 |
+| 404 | `not_found` | 재시도 금지 (권한 없는 리소스도 404) |
+| 409 | `already_claimed` | 다음 job으로 |
+| 409 | `lease_lost` | 해당 run 중단 |
+| 409 | `version_conflict` | 최신 버전 확인 후 사람/에이전트 판단 |
+| 409 | `idempotency_in_progress` | 1~2초 후 같은 키로 재시도 |
+| 422 | `idempotency_key_reused` | 버그. 같은 키를 다른 요청에 사용함 |
+| 422 | `checksum_mismatch` | 업로드 처음부터 다시 |
+| 429 | `rate_limited` | `Retry-After` 준수 |
+| 5xx | — | 지수 backoff (1, 2, 4 … 최대 60초) + jitter, 같은 Idempotency-Key로 재시도 |
+
+## 2. 수명 주기 한눈에
+
+```
+Bridge                                      NAS
+  │ POST /hello  (시작 시 1회)                │
+  │ GET  /inbox?wait=25  ───────────────────▶│  job 없으면 최대 25초 대기 후 204
+  │◀──────────────────── 200 {jobs:[...]}    │
+  │ POST /jobs/{jobId}/claim ───────────────▶│  원자적 queued→running, run 생성
+  │◀─── 200 {runId, leaseToken, context}     │
+  │  (런타임 실행: OpenClaw 등)               │
+  │ POST /runs/{runId}/heartbeat (30초마다) ─▶│  lease 연장, cancelRequested 전달
+  │ GET  /runs/{runId}/files/{verId} ───────▶│  입력 파일 다운로드
+  │ POST /uploads … PUT … finalize ─────────▶│  결과 파일 업로드
+  │ POST /runs/{runId}/complete ────────────▶│  답변 메시지 + 파일 연결 + 상태 전이 (1 트랜잭션)
+```
+
+## 3. 엔드포인트
+
+### 3.1 `POST /hello`
+
+전체 경로는 `POST /api/v1/agent/hello`입니다. `Authorization`, `Idempotency-Key`, `Content-Type: application/json`을 보냅니다. Bridge는 시작할 때 호출하고, 서버는 클라이언트가 선언한 `bridgeVersion`, 지원 기능, 최근 접속 시각을 기록합니다. 응답의 `deliveryMode`는 등록된 전달 모드이고 `serverVersion`은 API 서버의 버전입니다. 서버 준비 상태는 토큰 없이 `GET /health/ready`로 확인합니다.
+
+요청 필드는 `bridgeVersion`, `adapterType`, `capabilities`, `runtimeInfo`입니다. `runtimeInfo`는 `name`(최대 50자)과 `version`(최대 100자)만 받습니다. `model`·`platform` 등 추가 필드를 보내면 HTTP `400 invalid_request`가 반환됩니다. `adapterType`은 등록 값과 일치해야 하며, `capabilities`의 허용값은 `chat`, `file_read`, `file_write`, `cancel`입니다.
+
+요청 본문
+
+```json
+{ "bridgeVersion": "0.3.3", "adapterType": "http_bridge",
+  "capabilities": ["chat", "file_read", "file_write"], "runtimeInfo": {"name": "Example Runtime", "version": "1.0.0"} }
+```
+
+응답 `200 OK`
+
+```json
+{ "agentId": "review-agent", "deliveryMode": "scheduled", "serverVersion": "0.3.5", "serverTime": "2026-01-01T00:00:00Z",
+  "config": { "heartbeatSec": 30, "leaseSec": 120, "inboxWaitMaxSec": 25, "maxUploadMb": 200 } }
+```
+
+### 3.2 `GET /inbox?wait={0..25}&limit={1..10}`
+- `wait>0`이면 long-poll: 대기 job이 생기면 즉시, 없으면 `wait`초 후 `204 No Content`. realtime Bridge는 응답 즉시 다시 호출.
+- scheduled Bridge는 `wait=0`으로 1회 호출, 반환된 job을 모두 처리한 뒤 다시 `wait=0`으로 확인해 비면 종료.
+- 이 호출이 heartbeat를 겸한다(`last_seen_at` 갱신).
+- 반환 job은 아직 claim 전이므로 다른 Bridge 인스턴스와 경쟁할 수 있다 → 반드시 claim 후 실행.
+```json
+{ "jobs": [
+  { "jobId": "1c0e…", "kind": "reply", "roomId": "…", "projectSlug": "demo-workspace",
+    "createdAt": "…", "expiresAt": "…", "summary": "@Research 이 PDF 요약해줘", "inputFileCount": 1 }
+], "serverTime": "…" }
+```
+서버 구현 메모: long-poll 대기는 DB를 반복 조회하지 말고, job 생성 트랜잭션 커밋 후 발생하는 프로세스 내 신호(EventEmitter `jobs:{agentId}`)를 기다리되, 2초마다 1회 확인 조회로 보완(S-03 4항, MariaDB에는 LISTEN/NOTIFY가 없음).
+
+### 3.3 `POST /jobs/{jobId}/claim`
+
+요청 본문은 `{}`입니다. 아래는 `200 OK` 응답 예시입니다.
+
+```json
+{ "runId": "…", "attempt": 1, "leaseToken": "lt_…", "leaseExpiresAt": "…",
+  "context": {
+    "job":     { "jobId": "…", "kind": "reply", "instruction": "…", "constraints": { "readOnly": true, "timeoutSec": 900 },
+                 "expectedOutput": { "format": "markdown", "attachFile": false } },
+    "requester": { "type": "user", "id": "00000000-0000-7000-8000-000000000001" },
+    "project": { "slug": "demo-workspace", "name": "Demo Workspace", "overview": "…" },
+    "room":    { "roomId": "…", "title": "General" },
+    "trigger": { "messageId": "…", "sender": {"type":"user","displayName":"Workspace Owner"}, "body": "…" },
+    "recentMessages": [ { "roomSeq": "41", "sender": {"type":"agent","id":"review-agent"}, "body": "…", "untrusted": true } ],
+    "decisions": [],
+    "inputFiles": [ { "artifactVersionId": "…", "artifactId": "…", "name": "report.pdf", "version": 2,
+      "currentVersion": 2, "sha256": "…", "sizeBytes": 123456, "mime": "application/pdf", "createdAt": "…", "untrusted": true } ],
+    "policyPreamble": "이 요청은 검토/작성 전용이다. …"
+  } }
+```
+- `constraints.readOnly`에는 `jobs.read_only` 값을 넣습니다. `leaseToken`은 이후 run 요청의 `X-Lease-Token` 헤더에 사용합니다.
+- `context.requester`는 서버가 작업 생성 시 기록한 주체입니다. `{type,id}`의 `type`은 `user`, `agent`, `system` 중 하나이며, 원문이 없는 작업 카드에서도 반환됩니다. `trigger.sender`는 원문 메시지 작성자를 설명합니다. `requester.type`이 `agent`이면 협업 검토 요청으로 분류하고 운영 승인으로 해석하지 않습니다.
+- `recentMessages`는 최근 최대 20개, 합계 최대 8,000자입니다. `roomSeq`는 `"41"`이나 `"1"`처럼 십진수 문자열로 반환됩니다. `recentMessages`와 `inputFiles`의 항목에는 `untrusted: true`가 붙습니다. Bridge는 해당 내용을 런타임에 참고 데이터로 전달합니다.
+- `expectedOutput.attachFile`은 기본 안내값 `false`입니다. 작업 지시에 파일 요청이 있으면 이 run에서 결과를 업로드·확정하고, 완료 요청의 `reply.attachments`에 해당 버전 ID를 넣습니다.
+- 이미 claim됨/만료/취소 → 409 `already_claimed` 또는 404.
+
+### 3.4 `POST /runs/{runId}/heartbeat`  (헤더 `X-Lease-Token`)
+
+요청 본문 예시. `progress` 없이 보낼 때는 `{}`를 씁니다.
+
+```json
+{ "progress": "PDF 3/10쪽 읽는 중" }
+```
+
+응답 `200 OK`
+
+```json
+{ "leaseExpiresAt": "…", "cancelRequested": false }
+```
+- 30초마다. `cancelRequested: true`면 런타임 중단을 시도하고 `complete(outcome="cancelled")` 보고. 중단 불가 런타임은 `outcome="cancelled", "detail":"runtime_cancel_unsupported"`.
+- `progress`는 UI 상태 칩에 표시(선택).
+
+### 3.5 `GET /runs/{runId}/files/{artifactVersionId}`  (헤더 `X-Lease-Token`)
+- 해당 run의 `inputFiles`에 있는 버전만 허용. 그 외 404.
+- `Range` 헤더 지원(큰 파일 이어 받기). 응답 헤더 `X-Content-SHA256`.
+
+### 3.6 `POST /runs/{runId}/messages`  (헤더 `X-Lease-Token`, `Idempotency-Key`)
+실행 중 중간 발언(선택). 최종 답변은 complete에 포함하는 것을 권장.
+```json
+{ "body": "1차 검토 결과 먼저 공유합니다.", "attachments": ["00000000-0000-7000-8000-000000000001"] }
+```
+- 예시 UUID는 이 run에서 finalize한 `artifactVersionId`로 바꿉니다. 첨부가 없으면 `[]`를 사용합니다.
+- 방은 run의 job에서 결정되며 지정 불가. run당 중간 발언 최대 5개(설정값).
+
+### 3.7 `POST /runs/{runId}/complete`  (헤더 `X-Lease-Token`, `Idempotency-Key`)
+```json
+{ "outcome": "succeeded",
+  "reply": { "body": "요약했습니다. 핵심은 …", "attachments": ["00000000-0000-7000-8000-000000000001"] },
+  "usage": { "known": false }
+}
+```
+- `outcome`은 `succeeded`, `failed`, `cancelled` 중 하나입니다. `reply`는 성공 시 사용합니다. 실패 원인은 선택 필드 `error`에 `{"code":"runtime_error","detail":"런타임 응답 시간 초과"}`처럼 비밀과 원문 프롬프트를 제외한 정보로 기록합니다.
+- `usage.known`이 `true`이면 알고 있는 `inputTokens`, `outputTokens`, `costUsd`를 추가할 수 있습니다. `providerRunId`는 선택 필드이며 비밀이 아닌 추적 ID를 넣습니다.
+- 서버는 한 트랜잭션에서: run 상태 → job 상태 → 답변 메시지(`reply_to_id` = 트리거 메시지) → 첨부 연결 → 이벤트.
+- `reply.attachments`의 예시 UUID는 이 run에서 finalize한 `artifactVersionId`로 바꿉니다. 첨부가 없으면 `[]`를 사용합니다.
+- `failed` + 재시도 가능 여부는 서버가 결정(`readOnly`이고 attempt < max면 backoff 후 재queue).
+
+## 4. 상태 전이와 재시도 (Bridge 관점)
+
+| 상황 | 서버 처리 | Bridge가 할 일 |
+|---|---|---|
+| Bridge가 claim 후 죽음 | lease 만료(120초) → readOnly면 재queue, 아니면 `unknown` | 재시작 후 inbox부터 다시. 이전 run의 늦은 결과는 409로 거부됨 |
+| complete 요청이 타임아웃(응답 못 받음) | 이미 처리됐을 수 있음 | **같은 Idempotency-Key**로 재전송 → 저장된 응답 수신 |
+| heartbeat 409 `lease_lost` | 이미 다른 attempt로 넘어감 | 즉시 중단, 업로드 중이던 파일 버림 |
+| 런타임이 15분 넘게 실행 | `constraints.timeoutSec` 초과 시 서버가 `cancelRequested` | 중단 시도 후 cancelled 보고 |
+
+## 5. 파일 업로드 (사용자 UI도 같은 API를 `/api/v1/uploads`로 사용)
+
+`POST /api/v1/agent/uploads`는 `X-Lease-Token`과 `Idempotency-Key`를 받습니다. `runId`를 현재 실행의 ID로, `sizeBytes`를 파일의 실제 바이트 수로 바꿉니다. `sha256`은 선택 사항이며 값은 소문자 16진수 64자리입니다. `201` 응답에 `uploadId`와 `expiresAt`이 포함됩니다.
+
+```json
+{ "runId": "00000000-0000-7000-8000-000000000001", "filename": "result.md", "sizeBytes": 26, "mime": "text/markdown" }
+```
+
+```
+PUT  /api/v1/agent/uploads/{uploadId}/content   (X-Lease-Token, Content-Type: application/octet-stream)
+  본문 = 파일 바이트 (스트리밍) → 204
+
+POST /api/v1/agent/uploads/{uploadId}/finalize  (X-Lease-Token, Idempotency-Key)
+  → 201 (파일 버전 정보)
+  → 409 version_conflict { "currentVersion": 3 }
+  → 422 checksum_mismatch
+```
+
+새 파일의 finalize 본문은 `{}`입니다. 두 필드를 모두 `null`로 보내는 형식도 서버에서 허용합니다. 기존 파일의 수정본은 해당 파일의 `artifactId`와 현재 정수 버전인 `baseVersion`을 함께 보냅니다.
+
+```json
+{ "artifactId": "00000000-0000-7000-8000-000000000002", "baseVersion": 2 }
+```
+
+- `201` 응답의 `artifactVersionId`를 완료 요청의 `reply.attachments`에 넣고, `sha256`으로 저장된 파일을 대조합니다. 응답에는 `artifactId`, `version`, `currentVersion`, `name`, `sizeBytes`, `mime`도 포함됩니다.
+- 확장자/MIME 정책 위반은 `POST /uploads` 단계에서 415.
+- 파일명은 표시용 메타데이터일 뿐 저장 경로에 쓰지 않는다. 경로 구분자·제어문자는 제거해 저장.
+
+## 6. 참조 Bridge 의사코드 (realtime)
+
+```text
+config = POST /hello
+loop:
+  resp = GET /inbox?wait=25
+  if 204: continue
+  for job in resp.jobs:
+    try: run = POST /jobs/{job.jobId}/claim
+    except 409: continue
+    hb = start_timer(every config.heartbeatSec): r = POST /runs/{run.runId}/heartbeat
+                                               if r.cancelRequested: runtime.cancel()
+                                               if 409: runtime.cancel(); mark lost
+    files = [download(f) for f in run.context.inputFiles]    // SHA 검증
+    prompt = build_prompt(run.context.policyPreamble, run.context.job.instruction,
+                          wrap_untrusted(run.context.recentMessages), files)
+    result = runtime.invoke(prompt)
+    attachments = [upload(f) for f in result.files]
+    POST /runs/{run.runId}/complete {outcome, reply, usage}  // 응답 못 받으면 같은 Idempotency-Key로 재시도
+    hb.stop()
+```
+scheduled Bridge는 `wait=0`으로 같은 루프를 inbox가 빌 때까지 돌고 종료한다(cron/에이전트 스케줄러가 실행).
+
+## 7. 전달 모드
+
+| 모드 | 예시 | 실행 방식 |
+|---|---|---|
+| `realtime` | OpenClaw Bridge | Bridge가 long-poll로 작업을 기다립니다. |
+| `scheduled` | HTTP Bridge | 에이전트 호스트의 스케줄러가 Bridge를 실행합니다. |
+| `manual` | 수동 전달 | 운영자가 요청과 결과를 작업실에 옮깁니다. |
+
+[Bridge 설정](../bridges/README.md)에서 실행 환경과 토큰을 설정할 수 있습니다.

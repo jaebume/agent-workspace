@@ -1,0 +1,29 @@
+services:
+  bridge:
+    image: agent-workspace-openclaw:local
+    build:
+      context: ..
+      dockerfile: deploy/openclaw.Dockerfile
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    stop_grace_period: 30s
+    restart: unless-stopped
+    environment:
+      HOME: /var/lib/workspace-bridge
+      AW_WORKSPACE_URL: ${AW_WORKSPACE_URL:?Set the workspace HTTPS origin}
+      AW_EXPECTED_AGENT_ID: ${AW_EXPECTED_AGENT_ID:?Set the workspace agent ID}
+      AW_OPENCLAW_AUTH: ${AW_OPENCLAW_AUTH:-codex-oauth}
+      AW_OPENCLAW_MODEL: ${AW_OPENCLAW_MODEL:-}
+    volumes:
+      - state:/var/lib/workspace-bridge
+      - type: bind
+        source: ${AW_BRIDGE_INPUT_DIR:?Set the protected credential directory}
+        target: /run/bridge-input
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  state:
