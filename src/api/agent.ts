@@ -12,6 +12,8 @@ import { enqueueNotification } from './notifications.js'
 import { queueOwnerReply } from './owner-notifications.js'
 import { agentId, ids, missing, param, parse, Problem, strict, text, unique, uuid } from './problem.js'
 
+import { bodyAddresses, bodyMentionId } from '../shared/body-mentions.js'
+
 const prefix = '/api/v1/agent'
 const config = { heartbeatSec: 30, leaseSec: 120, inboxWaitMaxSec: 25, maxUploadMb: env.MAX_UPLOAD_MB }
 const roomSeq = z.string().regex(/^\d{1,19}$/)
@@ -58,6 +60,30 @@ async function postQuota(db: Db | typeof pool, roomId: string, agentId: string) 
   const count = Number(result.count)
   return { count, limit: postLimit, remaining: Math.max(0, postLimit - count), resetsAt: result.resetsAt,
     retryAfterSec: count >= postLimit ? Math.max(1, Number(result.retryAfter)) : null }
+}
+
+async function inferBodyMention(db: Db, roomId: string, callerId: string, body: string, explicitIds: string[]) {
+  const addresses = bodyAddresses(body)
+  if (!addresses.length) return
+  const members = await rows<Awaited<ReturnType<typeof permittedAgent>> & {
+    displayName: string; enabled: number; canPost: number;
+  }>(db, `SELECT a.id,a.display_name displayName,a.delivery_mode,a.default_job_ttl_sec,a.enabled,m.can_post canPost
+    FROM room_members m JOIN agents a ON a.id=m.principal_id
+    WHERE m.room_id=? AND m.principal_type='agent'`, [roomId])
+  const id = bodyMentionId(addresses, members)
+  const target = members.find(member => member.id === id)
+  if (!target || id === callerId || explicitIds.includes(target.id) ||
+      !target.enabled || !target.canPost || target.delivery_mode === 'manual') return
+
+  // The posting transaction already holds the room lock. Fence simultaneous or
+  // reciprocal implicit calls using the same job records that reach the inbox.
+  const recent = await first(db, `SELECT id FROM jobs WHERE room_id=? AND created_by_type='agent' AND kind='reply'
+    AND ((assignee_agent_id=? AND created_by_id=?) OR (assignee_agent_id=? AND created_by_id=?))
+    AND ((status='queued' AND expires_at>UTC_TIMESTAMP(6))
+      OR status IN ('running','awaiting_approval','cancel_requested')
+      OR (created_by_id=? AND updated_at>UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE))
+    LIMIT 1`, [roomId, target.id, callerId, callerId, target.id, target.id])
+  if (!recent) return target
 }
 
 export function agentRoutes(app: FastifyInstance) {
@@ -213,6 +239,12 @@ export function agentRoutes(app: FastifyInstance) {
       const targetIds = unique(input.mentionAgentIds)
       if (targetIds.includes(principal.id)) throw new Problem(400, 'invalid_assignee')
       const targets = await Promise.all(targetIds.map(target => permittedAgent(db, roomId, target)))
+      if (input.autoCall && !input.replyToId && targets.length < 10) {
+        // Keep leading indentation for code detection even though messages are stored trimmed.
+        const sourceBody = (req.body as { body?: string }).body ?? ''
+        const mentioned = await inferBodyMention(db, roomId, principal.id, sourceBody, targetIds)
+        if (mentioned) targets.push(mentioned)
+      }
       if (input.autoCall && !targets.length && authors) {
         const target = await replyAgent(db, room.id, principal, authors)
         if (target) targets.push(target)

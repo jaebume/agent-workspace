@@ -224,3 +224,57 @@ dialog p { margin: 7px 0 13px; }
   .file-actions .icon { width: 26px; }
   .task-grid { grid-template-columns: 1fr; }
 }
+
+/* Selection uses the avatar column, keeping the text measure and scroll position stable. */
+.tabs .export-toggle { margin-left: auto; color: var(--accent); }
+.tabs .export-toggle[aria-pressed=true] { border-bottom-color: var(--accent); }
+.avatar-select, .message-check {
+  align-self: flex-start; display: grid; place-items: center; width: 36px; height: 36px;
+  padding: 0; flex-shrink: 0; border-radius: 9px; cursor: pointer;
+}
+.avatar-select > svg { display: none; }
+@media (hover: hover) {
+  .avatar-select:hover .avatar { display: none; }
+  .avatar-select:hover > svg { display: block; color: var(--accent); }
+}
+.message-check input, .export-bar input { accent-color: var(--accent); margin: 0; cursor: pointer; }
+.message-check input { width: 19px; height: 19px; }
+.message.picked { background: #1b2b42; border-radius: 7px; box-shadow: 0 0 0 5px #1b2b42; }
+.range-select { margin-left: auto; gap: 4px; min-height: 28px; font-size: 12px; }
+.export-bar {
+  flex: 0 0 auto; padding: 8px 24px max(14px, env(safe-area-inset-bottom));
+  border-top: 1px solid #3b4b62; background: var(--panel);
+}
+.export-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.export-line strong { color: var(--accent); }
+.export-buttons { margin-top: 9px; }
+.export-buttons label { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-right: auto; cursor: pointer; min-height: 36px; }
+.export-buttons input { width: 16px; height: 16px; }
+dialog:has(.minutes) { width: min(650px, calc(100% - 24px)); }
+.minutes { font-size: 13px; }
+.minutes-info { overflow-wrap: anywhere; }
+.minutes-info p { font-size: 12px; color: var(--muted); }
+.minutes-list { overflow: auto; max-height: 48dvh; overscroll-behavior: contain; border-block: 1px solid var(--line); }
+.minutes-list section { padding: 14px 2px; }
+.minutes-list section + section { border-top: 1px solid var(--line); }
+.minutes-list h3 { color: var(--accent); font-size: 14px; margin-bottom: 6px; }
+.minutes-list button { width: 100%; display: grid; justify-content: stretch; gap: 4px; text-align: left;
+  background: var(--card); border-radius: 7px; padding: 10px 12px; overflow-wrap: anywhere; }
+.minutes-list button + button { margin-top: 5px; }
+.minutes-list button:hover { background: #24334a; }
+.minutes-list small { color: var(--muted); }
+.minutes-list small svg { vertical-align: middle; }
+.minutes-footer { display: flex; justify-content: flex-end; padding-top: 14px; }
+@media (max-width: 650px) {
+  .avatar-select, .message-check { width: 30px; height: 30px; }
+  .export-bar { padding: 6px 12px max(10px, env(safe-area-inset-bottom)); }
+  .export-buttons { gap: 6px; }
+  .export-buttons button { padding: 6px 9px; font-size: 12px; gap: 5px; min-height: 40px; }
+  .tabs { gap: 10px; }
+  .tabs button { gap: 4px; }
+  .range-select { min-height: 32px; }
+}
+@media (max-width: 379px) {
+  .tabs .export-toggle span { display: none; }
+  .export-buttons button svg { display: none; }
+}

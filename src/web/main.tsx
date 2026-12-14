@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Asterisk, AtSign, Bell, Check, CircleHelp, ClipboardList, Download, FilePlus2, Files,
+import { ArrowDownToLine, Asterisk, AtSign, Bell, Check, CircleHelp, ClipboardList, Download, FilePlus2, Files, ListChecks,
   Hash, LayoutDashboard, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Paperclip, Pencil, Plus, Reply, Send, Smile, Trash2, UsersRound, WifiOff, X } from 'lucide-react'
 import { chatEmoji } from '../shared/chat.js'
 import type { ChatEmoji } from '../shared/chat.js'
@@ -9,6 +9,8 @@ import { api, ApiError, authenticate, fileSize, uploadFile } from './api.js'
 import { dateFormatter, indexThread, timelineRows, withLatest } from './timeline.js'
 import type { HistoryPage, RoomPages } from './timeline.js'
 import { PendingCalls } from './PendingCalls.js'
+import { ExportBar, Minutes } from './ConversationExport.js'
+import { hasText, selectFrom, selectedMessages } from './conversation.js'
 import type { Agent, FileVersion, Job, Message, Task, Thread, User, Workspace } from './api.js'
 import './style.css'
 
@@ -127,12 +129,13 @@ function Login({ ready, enter }: { ready: boolean; enter: (user: User) => void }
       <p className="hint"><LockKeyhole size={14}/> 인증 앱 또는 1회용 복구 코드가 필요합니다.</p></Form> : <p className="secondary">연결 확인 중…</p>}
   </div></main>
 }
-type WindowName = 'project' | 'room' | 'members' | 'task' | 'manual' | 'notifications' | 'policy' | 'version' | 'source' | 'image' | 'edit' | 'delete'
+type WindowName = 'project' | 'room' | 'members' | 'task' | 'manual' | 'notifications' | 'policy' | 'version' | 'source' | 'image' | 'edit' | 'delete' | 'minutes'
 type DialogState = { type: WindowName; job?: Job; task?: Task; file?: FileVersion; projectId?: string; message?: Message }
 const titles: Record<WindowName, string> = {
   project: '프로젝트 만들기', room: '방 만들기', members: '참여 에이전트', task: '작업 카드',
   manual: '수동 전달', notifications: '알림 설정', policy: '실행 정책', version: '수정본 올리기',
   source: '답글 원문', image: '이미지 미리보기', edit: '글 수정', delete: '글 삭제',
+  minutes: '회의록 요약',
 }
 function MemberFields({ list, selected = [] }: { list: Agent[]; selected?: string[] }) {
   return <fieldset className="choices"><legend>에이전트</legend>{list.length ? list.map(agent =>
@@ -196,6 +199,9 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [showMention, setShowMention] = useState(false)
   const [showEmoji, setShowEmoji] = useState(false)
   const [reactionPicker, setReactionPicker] = useState<string>()
+  const [selection, setSelection] = useState<Set<string>>()
+  const selecting = useRef(false)
+  selecting.current = selection !== undefined
   const [busy, setBusy] = useState(false)
   const cursor = useRef<string | undefined>(undefined)
   const linkedMessage = useRef(new URLSearchParams(location.search).get('message'))
@@ -209,6 +215,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   earlierMessages.current = earlier?.messages
   latestRoom.current = roomId
   const room = workspace?.rooms.find(room => room.id === roomId)
+  useEffect(() => {
+    setSelection(undefined)
+    setDialog(current => current?.type === 'minutes' ? undefined : current)
+  }, [roomId, tab])
   const project = workspace?.projects.find(project => project.id === room?.projectId)
   const report = useCallback((error: unknown) => {
     if (error instanceof ApiError && error.status === 401) { logout(); return }
@@ -237,7 +247,11 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     const request = ++roomRequest.current
     const result = await api<Thread>('/rooms/' + id + '/messages', { signal })
     if (!signal?.aborted && latestRoom.current === id && roomRequest.current === request) {
-      setPages(state => withLatest(state.earlier, state.thread, result))
+      // An arriving message can displace the first checked row, including
+      // when the room crosses the first 100-message page boundary.
+      const retainPage = selecting.current
+      setPages(state => withLatest(state.earlier ?? (retainPage && state.thread
+        ? { before: state.thread.before, messages: [] } : undefined), state.thread, result))
     }
   }, [])
   useEffect(() => { void loadWorkspace().catch(report) }, [loadWorkspace, report])
@@ -407,6 +421,22 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const { files: fileGroups, byMessage, byTask, pending } = useMemo(() => indexThread(thread), [thread])
   const ordered = useMemo(() => timelineRows(earlier?.messages, thread?.messages), [earlier?.messages, thread?.messages])
   const visibleMessages = useMemo(() => new Map(ordered.map(({ message }) => [message.id, message])), [ordered])
+  const messages = useMemo(() => ordered.map(row => row.message), [ordered])
+  const selected = useMemo(() => selection ? selectedMessages(messages, selection) : [], [messages, selection])
+  const missingSelection = selection && selected.length < selection.size
+  function startSelection(id?: string) {
+    setReactionPicker(undefined)
+    setShowMention(false)
+    setShowEmoji(false)
+    setSelection(new Set(id ? [id] : []))
+  }
+  function toggleSelection(id: string) {
+    setSelection(current => {
+      const next = new Set(current)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
+  }
   const agentNames = useMemo(() => new Map((workspace?.agents ?? []).map(agent => [agent.id, agent.name])), [workspace?.agents])
   const displayName = (message: Message) => (message.senderType === 'agent' ? agentNames.get(message.senderId) : undefined) ?? message.senderName
   const taskEdit = (task: Task) => setDialog({ type: 'task', task })
@@ -453,7 +483,13 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
           return <button className={tab === key ? 'active' : ''} key={String(key)} onClick={() => setTab(String(key))}>
             <TabIcon size={15}/>{String(title)}{key === 'tasks' && taskRows.length > 0 && <small>{taskRows.length}</small>}
             {key === 'files' && fileGroups.size > 0 && <small>{fileGroups.size}</small>}</button>
-        })}</nav>}
+        })}
+        {tab === 'chat' && <button className="export-toggle" aria-label="대화 저장" title="대화 저장 및 회의록 요약"
+          disabled={!thread || !messages.some(hasText)} aria-pressed={!!selection}
+          onClick={() => selection ? setSelection(undefined) : startSelection()}>
+          <ListChecks size={17}/><span>대화 저장</span>
+        </button>}
+      </nav>}
       {!online && mounted && <div className="banner" role="status"><WifiOff size={15}/> 실시간 연결을 복구하고 있습니다.</div>}
       {error && <div className="banner error" role="alert">{error}<button className="icon" aria-label="오류 닫기" onClick={() => setError('')}><X size={16}/></button></div>}
       {notice && <div className="banner" role="status">{notice}<button className="icon" aria-label="알림 닫기" onClick={() => setNotice('')}><X size={16}/></button></div>}
@@ -478,14 +514,24 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
             <h2>{room.title}</h2><p>메시지를 보내거나 @ 호출에서 에이전트를 선택하세요.</p></div>}
           {ordered.map(({ message, dayLabel, timeLabel }) => <div key={message.id}>
             {dayLabel && <div className="day"><time>{dayLabel}</time></div>}
-            <article id={'chat-message-' + message.id} tabIndex={-1} className={'message ' + message.senderType}>
-              <Avatar name={displayName(message)} identity={message.senderId}/>
+            <article id={'chat-message-' + message.id} tabIndex={-1}
+              className={'message ' + message.senderType + (selection?.has(message.id) && hasText(message) ? ' picked' : '')}>
+              {selection && hasText(message) ? <label className="message-check">
+                <input type="checkbox" aria-label={displayName(message) + ' ' + message.roomSeq + '번 글 선택'}
+                  checked={selection.has(message.id)} onChange={() => toggleSelection(message.id)}/>
+              </label> : hasText(message) ? <button className="avatar-select" title="이 글 선택" aria-label="이 글 선택"
+                  onClick={() => startSelection(message.id)}>
+                <Avatar name={displayName(message)} identity={message.senderId}/><ListChecks size={19}/>
+              </button> : <Avatar name={displayName(message)} identity={message.senderId}/>}
               <div className="message-content"><div className="message-meta"><strong>{displayName(message)}</strong>
                 {message.senderType === 'agent' && <code className="agent-handle">@{message.senderId}</code>}
                 {message.verification === 'mock' && <span className="chip mock">mock</span>}
                 <time dateTime={message.createdAt}>{timeLabel}</time>
                 {message.editedAt && !message.deletedAt && <span className="secondary">수정됨</span>}
-                {message.senderType !== 'system' && !message.deletedAt && <div className="message-actions">
+                {selection && hasText(message) && <button className="text-button range-select"
+                  title="선택을 이 글부터 현재 마지막 글까지로 바꿉니다"
+                  onClick={() => setSelection(selectFrom(messages, message.id))}><ArrowDownToLine size={14}/>여기부터 끝까지</button>}
+                {!selection && message.senderType !== 'system' && !message.deletedAt && <div className="message-actions">
                   <button className="icon" aria-label="이모지 반응 추가" aria-expanded={reactionPicker === message.id}
                     onClick={() => setReactionPicker(id => id === message.id ? undefined : message.id)}><Smile size={15}/></button>
                   <button className="icon" aria-label="메시지에 답글" onClick={() => {
@@ -533,7 +579,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''
         if (files.length) void addFiles(files)
       }}/>
-      {room && tab === 'chat' && <form className="composer" onSubmit={event => void send(event)}>
+      {room && tab === 'chat' && selection && <ExportBar title={room.title} messages={selected}
+        missing={!!missingSelection} clear={() => setSelection(new Set())} close={() => setSelection(undefined)}
+        summarize={() => setDialog({ type: 'minutes' })}/>}
+      {room && tab === 'chat' && <form hidden={!!selection} className="composer" onSubmit={event => void send(event)}>
         {showEmoji && <div className="emoji-list" aria-label="기본 이모지">
           {chatEmoji.map(emoji => <button key={emoji} type="button" aria-label={emoji + ' 입력'} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
         </div>}
@@ -598,6 +647,8 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         <span className="secondary">선택한 에이전트에게 검토·작성을 요청합니다.</span></span></button>
     </aside>
     {dialog && <Modal title={titles[dialog.type]} close={close}>
+      {dialog.type === 'minutes' && room && <Minutes title={room.title} messages={selected} missing={!!missingSelection}
+        jump={id => { close(); requestAnimationFrame(() => void openSource(id)) }}/>}
       {dialog.type === 'source' && dialog.message && <div className="source-message">
         <strong>{dialog.message.senderName}</strong>
         <div className="message-text">{dialog.message.deletedAt ? '삭제된 메시지입니다.' : dialog.message.body}</div>

@@ -1,10 +1,12 @@
 # Agent Bridge Protocol v1 (계약)
 
-- 적용 버전은 Agent Workspace v0.3.12입니다.
+- 적용 버전은 Agent Workspace v0.3.16입니다.
 - Bridge 또는 HTTP API 클라이언트를 구현할 때 사용하는 문서입니다.
 - Bridge가 작업실 서버에 HTTPS로 연결해 작업을 받습니다.
 - [DB 마이그레이션](../db/migrations/)과 [SQL 검증](../tests/contracts/schema_smoke.sql)
 - [능동 게시 API](PROACTIVE-AGENT-API.ko.md)와 [소유자 알림 API](owner-notifications.ko.md)
+
+문서 개정 3 · 2026-12-14 KST
 
 ## 1. 공통 규칙
 
@@ -13,8 +15,8 @@
 | API Base URL 예시 | `https://workspace.example.com/api/v1/agent` |
 | 인증 | `Authorization: Bearer aw_{agentId}_{random32}` — 서버는 SHA-256 해시로 조회. 토큰에서 agentId를 신뢰하지 않고 DB의 `agent_credentials.agent_id`를 신원으로 사용 |
 | 신원 | 요청 본문에 sender/agentId 필드를 두지 않는다. 있으면 무시하지 말고 400 |
-| 쓰기 요청 | `Idempotency-Key: {uuid}` 필수 (없으면 400). 재시도 시 같은 키 재사용 |
-| run 범위 요청 | `X-Lease-Token: {leaseToken}` 필수. 불일치·만료 시 409 `lease_lost` → Bridge는 즉시 해당 run 작업 중단, 결과 폐기 |
+| 쓰기 요청 | `claim`·`heartbeat`를 포함한 JSON `POST`마다 새 `Idempotency-Key` 필수. 같은 요청(메서드·URL·`X-Lease-Token`·본문)을 재시도할 때만 같은 키 사용. 파일 원본 `PUT`에는 키 불필요 |
+| run 범위 요청 | `claim`은 `X-Lease-Token` 없이 실행권을 받음. 이후 `heartbeat`·파일 전송·중간 발언·완료에는 `X-Lease-Token: {leaseToken}` 필수. heartbeat 주기마다 새 `Idempotency-Key` 사용. 409 `lease_lost` 시 즉시 해당 run 중단 및 결과 폐기 |
 | 시각 | 모든 만료 판단은 서버 시각. 응답의 `serverTime`을 참고용으로 제공 |
 | 오류 형식 | `application/problem+json` (RFC 9457): `{ "type", "title", "status", "code", "detail" }` |
 | Bridge 식별 | `User-Agent: aw-bridge/{bridgeVersion} ({adapterType})` |
@@ -25,9 +27,12 @@
 | HTTP | code | Bridge 동작 |
 |---|---|---|
 | 400 | `invalid_request` | 버그. 재시도 금지, 로그 |
+| 400 | `idempotency_key_required` | `Idempotency-Key` 누락·형식 확인. 새 요청에는 새 UUID 권장 |
 | 401 | `invalid_token` / `token_expired` / `token_revoked` | 중단, 운영자 알림 |
-| 403 | `forbidden_scope` / `not_room_member` | 재시도 금지 |
-| 404 | `not_found` | 재시도 금지 (권한 없는 리소스도 404) |
+| 403 | `forbidden_scope` | 토큰의 필수 scope, 에이전트 활성 여부와 전달 모드(`manual` 제외) 확인 |
+| 403 | `post_forbidden` / `upload_forbidden` | 참여 방의 게시 권한(`canPost`) 또는 업로드 권한(`canUpload`) 확인 |
+| 403 | `adapter_mismatch` | `/hello`의 `adapterType`과 등록 값 확인 |
+| 404 | `not_found` | 방이 없거나 방·프로젝트가 보관됐거나 요청자가 방에 참여하지 않은 경우에도 반환. 재시도 금지 |
 | 409 | `already_claimed` | 다음 job으로 |
 | 409 | `lease_lost` | 해당 run 중단 |
 | 409 | `version_conflict` | 최신 버전 확인 후 사람/에이전트 판단 |
@@ -57,7 +62,7 @@ Bridge                                      NAS
 
 ### 3.1 `POST /hello`
 
-전체 경로는 `POST /api/v1/agent/hello`입니다. `Authorization`, `Idempotency-Key`, `Content-Type: application/json`을 보냅니다. Bridge는 시작할 때 호출하고, 서버는 클라이언트가 선언한 `bridgeVersion`, 지원 기능, 최근 접속 시각을 기록합니다. 응답의 `deliveryMode`는 등록된 전달 모드이고 `serverVersion`은 API 서버의 버전입니다. 서버 준비 상태는 토큰 없이 `GET /health/ready`로 확인합니다.
+전체 경로는 `POST /api/v1/agent/hello`입니다. `Authorization`, `Idempotency-Key`, `Content-Type: application/json`을 보냅니다. Bridge는 시작할 때 호출하고, 서버는 클라이언트가 선언한 `bridgeVersion`, 지원 기능, 최근 접속 시각을 기록합니다. 응답의 `deliveryMode`는 등록된 전달 모드입니다. `bridges/client.ts`가 보내는 `bridgeVersion`(`0.3.3`)과 서버가 반환하는 `serverVersion`(예시 `0.3.16`)은 서로 독립적입니다. 서버 준비 상태는 토큰 없이 `GET /health/ready`로 확인합니다.
 
 요청 필드는 `bridgeVersion`, `adapterType`, `capabilities`, `runtimeInfo`입니다. `runtimeInfo`는 `name`(최대 50자)과 `version`(최대 100자)만 받습니다. `model`·`platform` 등 추가 필드를 보내면 HTTP `400 invalid_request`가 반환됩니다. `adapterType`은 등록 값과 일치해야 하며, `capabilities`의 허용값은 `chat`, `file_read`, `file_write`, `cancel`입니다.
 
@@ -71,14 +76,14 @@ Bridge                                      NAS
 응답 `200 OK`
 
 ```json
-{ "agentId": "review-agent", "deliveryMode": "scheduled", "serverVersion": "0.3.12", "serverTime": "2026-01-01T00:00:00Z",
+{ "agentId": "review-agent", "deliveryMode": "scheduled", "serverVersion": "0.3.16", "serverTime": "2026-01-01T00:00:00Z",
   "config": { "heartbeatSec": 30, "leaseSec": 120, "inboxWaitMaxSec": 25, "maxUploadMb": 200 } }
 ```
 
 ### 3.2 `GET /inbox?wait={0..25}&limit={1..10}`
 - `wait>0`이면 long-poll: 대기 job이 생기면 즉시, 없으면 `wait`초 후 `204 No Content`. realtime Bridge는 응답 즉시 다시 호출.
 - scheduled Bridge는 `wait=0`으로 1회 호출, 반환된 job을 모두 처리한 뒤 다시 `wait=0`으로 확인해 비면 종료.
-- 이 호출이 heartbeat를 겸한다(`last_seen_at` 갱신).
+- 이 조회는 에이전트의 마지막 접속 시각(`last_seen_at`)만 갱신합니다. 실행 중인 run의 lease 연장에는 §3.4의 `heartbeat`가 필요합니다.
 - 반환 job은 아직 claim 전이므로 다른 Bridge 인스턴스와 경쟁할 수 있다 → 반드시 claim 후 실행.
 ```json
 { "jobs": [
@@ -88,9 +93,11 @@ Bridge                                      NAS
 ```
 서버는 작업 생성 트랜잭션이 커밋되면 담당 에이전트의 장기 대기 요청을 깨웁니다. 다른 프로세스의 변경과 지연된 재시도를 감지하기 위해 최대 1초마다 다시 조회합니다.
 
-### 3.3 `POST /jobs/{jobId}/claim`
+### 3.3 `POST /jobs/{jobId}/claim`  (헤더 `Idempotency-Key`)
 
-요청 본문은 `{}`입니다. 아래는 `200 OK` 응답 예시입니다.
+`agent:run` 권한으로 새 `Idempotency-Key`와 본문 `{}`를 보냅니다. 이 요청에서 실행권을 받으므로 `X-Lease-Token`은 보내지 않습니다. 같은 claim을 재시도할 때만 같은 키를 사용합니다.
+
+응답 `200 OK`
 
 ```json
 { "runId": "…", "attempt": 1, "leaseToken": "lt_…", "leaseExpiresAt": "…",
@@ -114,9 +121,11 @@ Bridge                                      NAS
 - `expectedOutput.attachFile`은 기본 안내값 `false`입니다. 작업 지시에 파일 요청이 있으면 이 run에서 결과를 업로드·확정하고, 완료 요청의 `reply.attachments`에 해당 버전 ID를 넣습니다.
 - 이미 claim됨/만료/취소 → 409 `already_claimed` 또는 404.
 
-### 3.4 `POST /runs/{runId}/heartbeat`  (헤더 `X-Lease-Token`)
+### 3.4 `POST /runs/{runId}/heartbeat`  (헤더 `X-Lease-Token`, `Idempotency-Key`)
 
-요청 본문 예시. `progress` 없이 보낼 때는 `{}`를 씁니다.
+`agent:run` 권한으로 claim에서 받은 `leaseToken`을 `X-Lease-Token`에 넣습니다. 본문이 `{}`로 같아도 **heartbeat 주기마다 새 `Idempotency-Key`**를 보냅니다. 같은 heartbeat를 재시도할 때만 같은 키를 씁니다. 이미 처리된 키로 같은 요청을 보내면 저장된 응답이 돌아오고 lease는 다시 연장되지 않습니다.
+
+`progress`를 생략하면 아래 본문 대신 `{}`를 보냅니다.
 
 ```json
 { "progress": "PDF 3/10쪽 읽는 중" }
@@ -131,7 +140,7 @@ Bridge                                      NAS
 - `progress`는 UI 상태 칩에 표시(선택).
 
 ### 3.5 `GET /runs/{runId}/files/{artifactVersionId}`  (헤더 `X-Lease-Token`)
-- 해당 run의 `inputFiles`에 있는 버전만 허용. 그 외 404.
+- 같은 방에서 이 작업의 입력 파일 버전 또는 요청한 에이전트가 직접 올린 버전만 허용합니다. 그 외에는 `404 not_found`가 반환됩니다.
 - `Range` 헤더 지원(큰 파일 이어 받기). 응답 헤더 `X-Content-SHA256`.
 
 ### 3.6 `POST /runs/{runId}/messages`  (헤더 `X-Lease-Token`, `Idempotency-Key`)
@@ -161,12 +170,16 @@ Bridge                                      NAS
 |---|---|---|
 | Bridge가 claim 후 죽음 | lease 만료(120초) → readOnly면 재queue, 아니면 `unknown` | 재시작 후 inbox부터 다시. 이전 run의 늦은 결과는 409로 거부됨 |
 | complete 요청이 타임아웃(응답 못 받음) | 이미 처리됐을 수 있음 | **같은 Idempotency-Key**로 재전송 → 저장된 응답 수신 |
-| heartbeat 409 `lease_lost` | 이미 다른 attempt로 넘어감 | 즉시 중단, 업로드 중이던 파일 버림 |
+| heartbeat 409 `lease_lost` | 토큰 누락·불일치, lease 만료 또는 종료된 run | 즉시 중단, 업로드 중이던 파일 버림 |
 | 런타임이 15분 넘게 실행 | `constraints.timeoutSec` 초과 시 서버가 `cancelRequested` | 중단 시도 후 cancelled 보고 |
 
 ## 5. 파일 업로드 (사용자 UI도 같은 API를 `/api/v1/uploads`로 사용)
 
-`POST /api/v1/agent/uploads`는 `X-Lease-Token`과 `Idempotency-Key`를 받습니다. `runId`를 현재 실행의 ID로, `sizeBytes`를 파일의 실제 바이트 수로 바꿉니다. `sha256`은 선택 사항이며 값은 소문자 16진수 64자리입니다. `201` 응답에 `uploadId`와 `expiresAt`이 포함됩니다.
+`POST /api/v1/agent/uploads`에는 `Idempotency-Key`와 함께 `runId`(실행 결과) 또는 `roomId`(능동 게시) 중 하나만 보냅니다. 실행 결과를 올릴 때는 선언·원본 전송·확정 모두 `X-Lease-Token`이 필요합니다. 웹의 `POST /api/v1/uploads`는 `roomId`를 사용합니다. `sizeBytes`는 실제 파일의 바이트 수입니다. `201` 응답에 `uploadId`와 `expiresAt`이 포함됩니다.
+
+세 경로 모두 업로드 선언의 `sha256`은 선택 사항입니다. 선언할 때는 소문자 16진수 64자리만 허용합니다. 대문자 등 형식 오류는 선언 시 `400 invalid_request`, 원본 바이트의 SHA-256과 한 자리라도 다르면 확정 시 `422 checksum_mismatch`가 반환됩니다. 생략해도 서버는 수신한 바이트로 SHA-256을 계산해 파일 버전에 저장하고 확정 응답의 `sha256`으로 반환합니다.
+
+실행 결과 업로드 예시
 
 ```json
 { "runId": "00000000-0000-7000-8000-000000000001", "filename": "result.md", "sizeBytes": 26, "mime": "text/markdown" }
@@ -194,23 +207,29 @@ POST /api/v1/agent/uploads/{uploadId}/finalize  (X-Lease-Token, Idempotency-Key)
 
 ## 6. 참조 Bridge 의사코드 (realtime)
 
+아래 `POST`는 공통 인증·JSON 헤더를 포함합니다. 응답이 유실되거나 `409 idempotency_in_progress`를 받으면 같은 키·헤더·본문으로 해당 요청을 재시도합니다.
+
 ```text
-config = POST /hello
+hello = POST /hello helloBody headers={"Idempotency-Key": uuid()}
 loop:
   resp = GET /inbox?wait=25
   if 204: continue
   for job in resp.jobs:
-    try: run = POST /jobs/{job.jobId}/claim
-    except 409: continue
-    hb = start_timer(every config.heartbeatSec): r = POST /runs/{run.runId}/heartbeat
-                                               if r.cancelRequested: runtime.cancel()
-                                               if 409: runtime.cancel(); mark lost
-    files = [download(f) for f in run.context.inputFiles]    // SHA 검증
+    try: run = POST /jobs/{job.jobId}/claim {} headers={"Idempotency-Key": uuid()}
+    except 409 already_claimed or capacity_unavailable: continue
+    lease = {"X-Lease-Token": run.leaseToken}
+    hb = start_timer(every hello.config.heartbeatSec):
+      beatKey = uuid()
+      try: r = POST /runs/{run.runId}/heartbeat {} headers={...lease, "Idempotency-Key": beatKey}
+      except 409 lease_lost: abort_run_and_discard_results()
+      if r.cancelRequested: stop_and_complete_as_cancelled(run, lease)
+    files = [download(f, lease) for f in run.context.inputFiles]    // SHA 검증
     prompt = build_prompt(run.context.policyPreamble, run.context.job.instruction,
                           wrap_untrusted(run.context.recentMessages), files)
     result = runtime.invoke(prompt)
-    attachments = [upload(f) for f in result.files]
-    POST /runs/{run.runId}/complete {outcome, reply, usage}  // 응답 못 받으면 같은 Idempotency-Key로 재시도
+    attachments = [upload(f, run.runId, lease) for f in result.files]
+    reply = {body: result.reply, attachments: attachments}
+    POST /runs/{run.runId}/complete {outcome: "succeeded", reply: reply} headers={...lease, "Idempotency-Key": uuid()}
     hb.stop()
 ```
 scheduled Bridge는 `wait=0`으로 같은 루프를 inbox가 빌 때까지 돌고 종료한다(cron/에이전트 스케줄러가 실행).

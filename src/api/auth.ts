@@ -7,6 +7,7 @@ import { env, publicUrl, secret } from './config.js'
 import { first, pool, transaction, write } from './db.js'
 import type { Db } from './db.js'
 import { parse, Problem, strict, text } from './problem.js'
+import { createRateLimit } from './rate-limit.js'
 
 export type User = { type: 'user'; id: string; displayName: string; role: string; session: string }
 export type Agent = { type: 'agent'; id: string; adapter: string; mode: string; scopes: string[] }
@@ -71,18 +72,11 @@ export async function user(request: FastifyRequest, reply: FastifyReply): Promis
   }
   return { type: 'user', id: info.id, displayName: info.displayName, role: info.role, session }
 }
-const limits = new Map<string, { count: number; until: number }>()
+const retryAfter = createRateLimit()
 export function rate(key: string, max: number, reply: FastifyReply) {
-  const now = Date.now()
-  const record = limits.get(key)
-  if (!record || record.until <= now) {
-    if (limits.size >= 5000) {
-      for (const [entry, window] of limits) if (window.until <= now) limits.delete(entry)
-      if (limits.size >= 5000) throw new Problem(429, 'rate_limited')
-    }
-    limits.set(key, { count: 1, until: now + 60000 })
-  } else if (++record.count > max) {
-    reply.header('Retry-After', Math.ceil((record.until - now) / 1000))
+  const seconds = retryAfter(key, max)
+  if (seconds > 0) {
+    reply.header('Retry-After', seconds)
     throw new Problem(429, 'rate_limited')
   }
 }

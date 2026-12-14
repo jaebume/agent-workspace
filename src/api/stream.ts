@@ -37,11 +37,18 @@ export function streamRoutes(app: FastifyInstance) {
       if (!raw.write(line)) await once(raw, 'drain', { signal })
     }
     let lastPing = Date.now()
+    const sessionHash = sha(principal.session)
     try {
       await send('retry: 1500\n: connected\n\n')
       while (!signal.aborted) {
-        const bounds = (await first<{ seq: bigint; oldest: bigint | null }>(pool, `
-          SELECT last_seq seq,(SELECT MIN(seq) FROM events) oldest FROM stream_counter WHERE id=1`))!
+        // Recheck the original session before each batch, including reconnects.
+        const bounds = await first<{ seq: bigint; oldest: bigint | null }>(pool, `
+          SELECT c.last_seq seq,(SELECT MIN(seq) FROM events) oldest
+          FROM stream_counter c JOIN user_sessions s ON s.token_hash=? AND s.user_id=?
+          JOIN users u ON u.id=s.user_id
+          WHERE c.id=1 AND s.expires_at>UTC_TIMESTAMP(6) AND u.disabled_at IS NULL`,
+          [sessionHash, principal.id])
+        if (!bounds) break
         if (cursor === null) {
           cursor = bounds.seq
           await send('id: ' + cursor + '\nevent: ready\ndata: {}\n\n')
@@ -70,9 +77,6 @@ export function streamRoutes(app: FastifyInstance) {
           }
         }
         if (Date.now() - lastPing >= 15000) {
-          const authorized = await first(pool, `SELECT s.user_id FROM user_sessions s JOIN users u ON u.id=s.user_id
-            WHERE s.token_hash=? AND s.expires_at>UTC_TIMESTAMP(6) AND u.disabled_at IS NULL`, [sha(principal.session)])
-          if (!authorized) break
           await send(': ping\n\n')
           lastPing = Date.now()
         }
