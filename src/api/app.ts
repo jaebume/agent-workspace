@@ -6,6 +6,8 @@ import cookies from '@fastify/cookie'
 import helmet from '@fastify/helmet'
 import staticFiles from '@fastify/static'
 import { agentRoutes } from './agent.js'
+import { memoryRoutes } from './memory.js'
+import { memoryAdminRoutes } from './memory-admin.js'
 import { chatRoutes } from './chat.js'
 import { authRoutes, issue, mac } from './auth.js'
 import { aliasHosts, proxyAddresses, publicUrl } from './config.js'
@@ -76,6 +78,8 @@ export async function buildApp(options: { worker?: boolean; logger?: boolean } =
   authRoutes(app)
   workspaceRoutes(app)
   agentRoutes(app)
+  memoryRoutes(app)
+  memoryAdminRoutes(app)
   chatRoutes(app)
   fileRoutes(app)
   streamRoutes(app)
@@ -83,8 +87,14 @@ export async function buildApp(options: { worker?: boolean; logger?: boolean } =
   ownerNotificationRoutes(app)
   const assets = resolve('dist/web')
   if (existsSync(assets)) {
+    // Never reuse a cached entry document after a deployment. Hashed assets stay cacheable.
+    app.addHook('onSend',async (_req,reply,payload)=>{
+      if (String(reply.getHeader('content-type')).startsWith('text/html')) reply.header('Cache-Control','no-store')
+      return payload
+    })
     await app.register(staticFiles, { root: assets, index: false, maxAge: '1h' })
-    app.get('/', async (_req, reply) => reply.header('Cache-Control', 'no-cache').sendFile('index.html'))
+    app.get('/', async (_req, reply) => reply.sendFile('index.html'))
+    app.get('/memory', async (_req, reply) => reply.sendFile('index.html'))
   }
   app.setNotFoundHandler(() => { throw missing() })
   if (options.worker !== false) {

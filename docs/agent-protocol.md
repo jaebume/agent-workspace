@@ -1,12 +1,26 @@
 # Agent Bridge Protocol v1 (계약)
 
-- 적용 버전은 Agent Workspace v0.3.16입니다.
+- 적용 버전은 Agent Workspace v0.3.33입니다.
 - Bridge 또는 HTTP API 클라이언트를 구현할 때 사용하는 문서입니다.
 - Bridge가 작업실 서버에 HTTPS로 연결해 작업을 받습니다.
 - [DB 마이그레이션](../db/migrations/)과 [SQL 검증](../tests/contracts/schema_smoke.sql)
 - [능동 게시 API](PROACTIVE-AGENT-API.ko.md)와 [소유자 알림 API](owner-notifications.ko.md)
 
-문서 개정 3 · 2026-12-14 KST
+문서 개정 4 · 2026-12-19 KST
+
+## 작업 카드와 실행기 API
+
+소유자가 작업 카드를 만들면 담당 에이전트가 실행하고 검토 결과를 제출합니다. `work.permission`이 `read_only`이면 `reply.body`에 결과를 작성합니다. `artifact_write`이면 결과 파일을 한 개 이상 첨부합니다. 진행할 수 없을 때는 `outcome`을 `blocked`로 정하고 `reply`를 생략하며 `error.code`와 `error.detail`을 보냅니다.
+
+- 일반 호출과 직접 실행은 기존 `GET /api/v1/agent/inbox`와 빈 JSON 객체로 claim하는 방식을 유지합니다. 응답의 `jobs[].executor` 기본값은 `agent`입니다.
+- 외부 HTTP Bridge는 `agent:inbox`와 `agent:run` 범위로 `GET /api/v1/agent/inbox?executors=claude&wait=25`처럼 조회합니다. 여러 실행 방식을 맡으면 `agent,codex,claude,herdr` 중 실제 처리할 값만 쉼표로 연결합니다. 외부 실행기 등록은 90초간 유지되며 일반 조회로 지워지지 않습니다.
+- 일치하는 카드만 같은 자격으로 `POST /api/v1/agent/jobs/{jobId}/claim`에 `{"executor":"claude"}`처럼 명시해 접수합니다. 접수 직후 heartbeat에 고유한 `externalRunId`를 등록하고 성공할 때 complete에도 같은 값을 넣습니다. 한 에이전트의 동시 실행 한도는 1건입니다.
+- 예시 ID `desktop`의 Claude 실행은 읽기 전용입니다. `reviewbot`은 별도 소스 검토 전용으로 예약된 ID입니다. 예제 설치는 이 실행기나 전용 자격을 생성하지 않습니다.
+- 비서별 문서 저장소를 사용하려면 [대상 목록](../src/api/memory-policy.ts)에 있는 에이전트에 소유자가 별도의 기억 전용 자격을 발급해야 합니다. 관리 전용 ID는 `memory-admin`입니다. 일반 작업용 자격과 분리하고 Bridge에는 `AW_WORKSPACE_URL`로 자기 서버 주소를 지정합니다.
+
+### 작업 결과 결정
+
+소유자 세션으로 `POST /api/v1/rooms/{roomId}/tasks/{taskId}/decision`에 카드 상세에서 받은 `resultHash`와 불리언 `accepted`를 제출합니다. 세션의 CSRF 헤더와 새 `Idempotency-Key`가 필요합니다. `note`는 선택 문자열이며 공백 제거 후 최대 500자입니다. 생략하거나 비워 두면 빈 문자열로 저장합니다. 승인 여부와 결정 시각은 계속 기록합니다. 결과가 바뀌어 409가 반환되면 카드를 다시 확인하세요.
 
 ## 1. 공통 규칙
 
@@ -83,7 +97,7 @@ Bridge                                      NAS
 ### 3.2 `GET /inbox?wait={0..25}&limit={1..10}`
 - `wait>0`이면 long-poll: 대기 job이 생기면 즉시, 없으면 `wait`초 후 `204 No Content`. realtime Bridge는 응답 즉시 다시 호출.
 - scheduled Bridge는 `wait=0`으로 1회 호출, 반환된 job을 모두 처리한 뒤 다시 `wait=0`으로 확인해 비면 종료.
-- 이 조회는 에이전트의 마지막 접속 시각(`last_seen_at`)만 갱신합니다. 실행 중인 run의 lease 연장에는 §3.4의 `heartbeat`가 필요합니다.
+- 이 조회는 에이전트의 마지막 접속 시각(`last_seen_at`)과 명시한 외부 실행기의 등록을 갱신합니다. 실행 중인 run의 lease 연장에는 §3.4의 `heartbeat`가 필요합니다.
 - 반환 job은 아직 claim 전이므로 다른 Bridge 인스턴스와 경쟁할 수 있다 → 반드시 claim 후 실행.
 ```json
 { "jobs": [

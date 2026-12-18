@@ -8,11 +8,12 @@ import { first, pool, transaction, write } from './db.js'
 import type { Db } from './db.js'
 import { parse, Problem, strict, text } from './problem.js'
 import { createRateLimit } from './rate-limit.js'
+import { memoryScope, adminScope } from './memory-policy.js'
 
 export type User = { type: 'user'; id: string; displayName: string; role: string; session: string }
 export type Agent = { type: 'agent'; id: string; adapter: string; mode: string; scopes: string[] }
 export type Principal = User | Agent
-export type AgentScope = 'agent:run' | 'agent:inbox' | 'agent:post' | 'agent:owner-notify'
+export type AgentScope = 'agent:run' | 'agent:inbox' | 'agent:review' | 'agent:post' | 'agent:owner-notify' | typeof memoryScope | typeof adminScope
 const sessionCookie = '__Host-aw_session'
 const loginCookie = '__Host-aw_login'
 const cookie = { path: '/', httpOnly: true, sameSite: 'lax', secure: true } as const
@@ -45,9 +46,9 @@ export const passwordHash = (password: string) => hash(password, { memoryCost: 6
 export const totp = (base32: string, label?: string) => new TOTP({
   issuer: 'Agent Workspace', label, secret: Secret.fromBase32(base32), algorithm: 'SHA1', digits: 6, period: 30,
 })
-export function audit(db: Db | typeof pool, type: string, id: string, action: string, outcome: string, target?: string) {
-  return write(db, 'INSERT INTO audit_logs (principal_type,principal_id,action,outcome,target_id) VALUES (?,?,?,?,?)',
-    [type, id, action, outcome, target ?? null])
+export function audit(db: Db | typeof pool, type: string, id: string, action: string, outcome: string, target?: string, detail?: object) {
+  return write(db, 'INSERT INTO audit_logs (principal_type,principal_id,action,outcome,target_id,detail) VALUES (?,?,?,?,?,?)',
+    [type, id, action, outcome, target ?? null, detail ? JSON.stringify(detail) : null])
 }
 function verifyOrigin(request: FastifyRequest) {
   if (request.headers.origin !== publicUrl.origin) throw new Problem(403, 'invalid_origin')
@@ -80,21 +81,26 @@ export function rate(key: string, max: number, reply: FastifyReply) {
     throw new Problem(429, 'rate_limited')
   }
 }
-export async function agent(request: FastifyRequest, reply: FastifyReply, scope: AgentScope | AgentScope[]): Promise<Agent> {
+export async function agent(request: FastifyRequest, reply: FastifyReply, scope: AgentScope | AgentScope[]): Promise<Agent & { credentialId: string; ownerId: string }> {
   rate('agent-ip:' + request.ip, 600, reply)
   const bearer = request.headers.authorization?.match(/^Bearer (aw_[a-z0-9_-]{1,160})$/i)?.[1]
   if (!bearer) throw new Problem(401, 'invalid_token')
   const credential = await first<{
-    id: string; credentialId: string; adapter: string; mode: string; enabled: number; scopes: string[]; revoked: Date; expired: number
-  }>(pool, `SELECT a.id,c.id credentialId,a.adapter_type adapter,a.delivery_mode mode,a.enabled,c.scopes,
+    id: string; ownerId: string; credentialId: string; adapter: string; mode: string; enabled: number; scopes: string[]; revoked: Date; expired: number
+  }>(pool, `SELECT a.id,a.owner_user_id ownerId,c.id credentialId,a.adapter_type adapter,a.delivery_mode mode,a.enabled,c.scopes,
     c.revoked_at revoked,(c.expires_at<=UTC_TIMESTAMP(6)) expired
     FROM agent_credentials c JOIN agents a ON a.id=c.agent_id WHERE c.token_hash=?`, [sha(bearer)])
   if (!credential) throw new Problem(401, 'invalid_token')
   if (credential.revoked) throw new Problem(401, 'token_revoked')
   if (credential.expired) throw new Problem(401, 'token_expired')
-  rate('agent:' + credential.id, 120, reply)
+  const memory = credential.scopes.some(s => s === memoryScope || s === adminScope)
+  rate((memory ? 'memory:' : 'agent:') + credential.id, 120, reply)
   const acceptedScopes = Array.isArray(scope) ? scope : [scope]
-  if (!credential.enabled || !acceptedScopes.some(value => credential.scopes.includes(value)) || credential.mode === 'manual') {
+    const review = credential.scopes.includes('agent:review')
+    if (!credential.enabled || (memory && credential.scopes.length !== 1) ||
+        (review && (credential.id !== 'reviewbot' || credential.scopes.length !== 3 ||
+          !credential.scopes.some(s=>/^room:[a-f0-9-]{36}$/.test(s)) || !credential.scopes.some(s=>/^project:[a-f0-9-]{36}$/.test(s)))) ||
+      !acceptedScopes.some(value => credential.scopes.includes(value)) || credential.mode === 'manual') {
     await audit(pool, 'agent', credential.id, 'agent.scope', 'denied')
     throw new Problem(403, 'forbidden_scope')
   }
@@ -103,9 +109,12 @@ export async function agent(request: FastifyRequest, reply: FastifyReply, scope:
     await audit(pool, 'agent', credential.id, 'agent.identity_override', 'denied')
     throw new Problem(400, 'invalid_request')
   }
-  await write(pool, `UPDATE agent_credentials SET last_used_at=UTC_TIMESTAMP(6)
-    WHERE id=? AND (last_used_at IS NULL OR last_used_at<UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE)`, [credential.credentialId])
+  if (!credential.scopes.includes(memoryScope)) await markUsed(credential.credentialId)
   return { ...credential, type: 'agent' }
+}
+export async function markUsed(credentialId: string) {
+  await write(pool, `UPDATE agent_credentials SET last_used_at=UTC_TIMESTAMP(6)
+    WHERE id=? AND (last_used_at IS NULL OR last_used_at<UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE)`, [credentialId])
 }
 
 export function authRoutes(app: FastifyInstance) {

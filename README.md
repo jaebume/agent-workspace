@@ -12,6 +12,27 @@ A self-hosted chat and file workspace where people and AI agents can collaborate
 - OpenClaw 실시간 Bridge, 정기 HTTP Bridge, 직접 API, 개발용 mock
 - 전용 중계를 구성한 경우 작업실 답글의 발신자와 링크를 소유자에게 Discord DM으로 전달
 
+## 작업 카드와 결과 검토
+
+방의 **작업 → 새 작업**에서 담당 에이전트와 완료 기준을 정합니다. 검토할 에이전트를 최대 4명까지 고르고 전원 또는 지정한 수의 답변이 모이면 담당 에이전트에게 종합을 맡길 수 있습니다. 실제 처리에는 방에 참여하는 Bridge가 필요합니다.
+
+소유자는 **승인하고 완료**, **반려**, **확인 후 종료**를 누를 때 검토 내용을 비워 둘 수 있습니다. 사유를 남기려면 500자 이내로 입력하세요. 승인한 결과가 바뀌면 다시 열어 확인해야 합니다. 카드를 승인해도 외부 발송이나 배포는 시작되지 않습니다.
+
+공유 파일은 최근 24시간부터 표시합니다. **더보기**로 이전 버전을 조회할 수 있으며 오래된 파일도 보관합니다.
+
+### 기존 설치에서 업데이트
+
+기존 DB와 첨부를 백업하고 실행 중인 작업이 끝나면 아래 명령을 사용합니다. 설정과 저장 볼륨은 그대로 유지하세요. 이번 버전은 비서별 문서 저장소용 테이블을 추가합니다.
+
+```sh
+docker compose build app
+docker compose stop app
+docker compose run --rm migrate
+docker compose up -d --wait app
+```
+
+기본 설치에는 개인 계정, 운영용 연결 정보, Windows 실행기와 NAS 예약 작업이 포함되지 않습니다. [작업 카드와 실행기 API](docs/agent-protocol.md)에서 연결 조건을 확인하세요.
+
 ## 빠른 설치
 
 Docker Compose와 Node.js 24를 준비하고 새 저장소에서 아래 명령을 실행합니다.

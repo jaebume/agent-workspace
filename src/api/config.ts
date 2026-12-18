@@ -17,6 +17,7 @@ export const env = z.object({
   DB_USER: z.string().default('aw_app'),
   DB_PASSWORD: z.string().optional(),
   DB_PASSWORD_FILE: z.string().optional(),
+  MEMORY_ADMIN_OUTBOX: z.string().default(''),
   AW_SECRET: z.string().optional(),
   AW_SECRET_FILE: z.string().optional(),
   ARTIFACT_ROOT: z.string().default('data/artifacts'),

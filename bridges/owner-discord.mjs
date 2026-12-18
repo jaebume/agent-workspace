@@ -30,7 +30,7 @@ async function request(url, authorization, method, json, fetcher, signal) {
   return response.status === 204 ? undefined : await response.json()
 }
 
-export async function sendOwnerDiscord({ botToken, recipient, workspaceOrigin, notification, deadline, signal, fetcher = fetch }) {
+export async function sendOwnerDiscord({ botToken, recipient, workspaceOrigin, notification, deadline, signal, fetcher = fetch }, beforeSend = async () => {}) {
   if (!snowflake.test(recipient)) throw Error('The owner Discord user ID must be set explicitly')
   const link = new URL(notification.link)
   if (link.origin !== workspaceOrigin || link.username || link.password || link.pathname !== '/' ||
@@ -54,6 +54,8 @@ export async function sendOwnerDiscord({ botToken, recipient, workspaceOrigin, n
     throw Error('Discord did not confirm the configured private DM recipient')
   }
   if (!Number.isFinite(deadline) || performance.now() + 11000 >= deadline) throw Error('Discord notification window expired')
+  await beforeSend()
+  if (performance.now() + 11000 >= deadline) throw Error('Discord notification window expired')
   const sent = await discord('/channels/' + channel.id + '/messages', {
     content: title + '\n' + safeLink.href,
     flags: 4, allowed_mentions: { parse: [] }, enforce_nonce: true,
@@ -77,6 +79,39 @@ async function persist(path, record) {
   await rename(temp, path)
 }
 
+async function preservePending(path, pending) {
+  const archive = path + '.unconfirmed-' + randomUUID() + '.json'
+  await rename(path, archive)
+  console.warn(JSON.stringify({ event: 'owner_dm_unconfirmed', notificationId: pending.messageId, archive }))
+}
+
+export async function processOwnerPending(path, pending, workspaceRequest, send) {
+  if (!uuid.test(pending.messageId) || !uuid.test(pending.deliveryId) ||
+      (pending.receipt != null && !snowflake.test(pending.receipt)) ||
+      (!pending.receipt && pending.phase !== 'prepared')) {
+    await preservePending(path, pending)
+    return
+  }
+  const target = '/' + pending.messageId
+  if (!pending.receipt) {
+    const claimStarted = performance.now()
+    const notice = await workspaceRequest(target + '/claim', 'PUT', {
+      deliveryId: pending.deliveryId, renewUnsent: true,
+    })
+    if (notice.messageId !== pending.messageId) throw Error('Unexpected claimed notification')
+    if (notice.delivered) { await unlink(path); return }
+    const deadline = claimStarted + notice.remainingMs
+    if (!Number.isFinite(deadline) || performance.now() + 22000 >= deadline) return
+    const sending = { ...pending, phase: 'sending' }
+    const receipt = await send(notice, deadline, () => persist(path, sending))
+    pending = { ...sending, receipt }
+    await persist(path, pending)
+  }
+  await workspaceRequest(target + '/ack', 'PUT', { deliveryId: pending.deliveryId, receipt: pending.receipt })
+  console.log(JSON.stringify({ event: 'owner_dm_delivered', notificationId: pending.messageId }))
+  await unlink(path)
+}
+
 async function relay() {
   const workspace = new URL(process.env.AW_WORKSPACE_URL)
   if (workspace.protocol !== 'https:' || workspace.href !== workspace.origin + '/') throw Error('Set the workspace HTTPS origin')
@@ -93,47 +128,36 @@ async function relay() {
   const wait = ms => delay(ms, undefined, { signal: stop.signal }).catch(() => {})
   const workspaceRequest = (suffix, method = 'GET', input) => request(workspace.origin + scopePath + suffix,
     'Bearer ' + workspaceToken, method, input, fetch, stop.signal)
-  let pending
-  try { pending = JSON.parse(await readFile(path, 'utf8')) } catch (error) { if (error.code !== 'ENOENT') throw error }
+  const reported = new Set()
   while (!stop.signal.aborted) {
+    let pending
     try {
+      try { pending = JSON.parse(await readFile(path, 'utf8')) } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
       if (!pending) {
-        const { notifications } = await workspaceRequest('')
+        const { notifications, staleClaims = [] } = await workspaceRequest('')
+        for (const item of staleClaims) {
+          if (reported.has(item.messageId)) continue
+          console.warn(JSON.stringify({ event: 'owner_dm_stale_claim', notificationId: item.messageId, claimedAt: item.claimedAt }))
+          reported.add(item.messageId)
+        }
         const item = notifications[0]
         if (!item) { await wait(15000); continue }
         if (!uuid.test(item.messageId)) throw Error('Invalid notification ID')
-        pending = { messageId: item.messageId, deliveryId: randomUUID() }
+        pending = { messageId: item.messageId, deliveryId: randomUUID(), phase: 'prepared' }
         await persist(path, pending)
       }
-      const target = '/' + pending.messageId
-      if (!pending.receipt) {
-        const claimStarted = performance.now()
-        const notice = await workspaceRequest(target + '/claim', 'PUT', { deliveryId: pending.deliveryId })
-        if (notice.messageId !== pending.messageId) throw Error('Unexpected claimed notification')
-        if (notice.delivered) {
-          await unlink(path); pending = undefined; continue
-        }
-        const deadline = claimStarted + notice.remainingMs
-        if (!Number.isFinite(deadline) || performance.now() + 22000 >= deadline) {
-          console.warn(JSON.stringify({ event: 'owner_dm_unconfirmed', notificationId: pending.messageId }))
-          await unlink(path); pending = undefined; continue
-        }
-        const receipt = await sendOwnerDiscord({ botToken, recipient, workspaceOrigin: workspace.origin, notification: notice, deadline, signal: stop.signal })
-        const delivered = { ...pending, receipt }
-        await persist(path, delivered)
-        pending = delivered
-      }
-      await workspaceRequest(target + '/ack', 'PUT', { deliveryId: pending.deliveryId, receipt: pending.receipt })
-      console.log(JSON.stringify({ event: 'owner_dm_delivered', notificationId: pending.messageId }))
-      await unlink(path)
-      pending = undefined
+      await processOwnerPending(path, pending, workspaceRequest, (notification, deadline, beforeSend) =>
+        sendOwnerDiscord({ botToken, recipient, workspaceOrigin: workspace.origin, notification, deadline, signal: stop.signal }, beforeSend))
+      if (await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error })) await wait(5000)
     } catch (error) {
       if (stop.signal.aborted) return
       if (error instanceof RequestError && [401, 403].includes(error.status)) throw error
       if (error instanceof RequestError && [404, 409].includes(error.status) && pending) {
         console.warn(JSON.stringify({ event: 'owner_dm_unavailable', notificationId: pending.messageId, status: error.status }))
-        await unlink(path)
-        pending = undefined
+        await preservePending(path, pending)
+        continue
       }
       await wait(Math.max(5000, (error.retryAfter ?? 0) * 1000))
     }

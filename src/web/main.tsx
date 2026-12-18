@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
+import { fileTime, useFilePages } from './FilePages.js'
+import manifest from '../../package.json' with {type:'json'}
 import { createRoot } from 'react-dom/client'
 import { ArrowDownToLine, Asterisk, AtSign, Bell, Check, CircleHelp, ClipboardList, Download, FilePlus2, Files, ListChecks,
   Hash, LayoutDashboard, LockKeyhole, LogOut, Menu, MessageSquare, PanelRight, Paperclip, Pencil, Plus, Reply, Send, Smile, Trash2, UsersRound, WifiOff, X } from 'lucide-react'
 import { chatEmoji } from '../shared/chat.js'
 import type { ChatEmoji } from '../shared/chat.js'
 import { api, ApiError, authenticate, fileSize, uploadFile } from './api.js'
-import { dateFormatter, indexThread, timelineRows, withLatest } from './timeline.js'
+import { dateFormatter, indexThread, requestFence, resetPages, timelineRows, withLatest } from './timeline.js'
 import type { HistoryPage, RoomPages } from './timeline.js'
 import { PendingCalls } from './PendingCalls.js'
+import { MemoryOverview } from './MemoryOverview.js'
+import { WorkBoard, WorkCard, WorkDetail, WorkEditor, workLabel } from './WorkBoard.js'
 import { ExportBar, Minutes } from './ConversationExport.js'
-import { hasText, selectFrom, selectedMessages } from './conversation.js'
+import { hasText, reviewRange, selectFrom, selectedMessages, selectionChanged, verifiedSelection } from './conversation.js'
 import type { Agent, FileVersion, Job, Message, Task, Thread, User, Workspace } from './api.js'
 import './style.css'
 
@@ -69,7 +73,7 @@ function FileCard({ file, versions = [], revise, attach }: { file: FileVersion; 
   const current = versions.find(version => version.artifactVersionId === picked) ?? file
   return <div className="file-card">
     <span className="file-icon"><Files size={19}/></span>
-    <div className="file-name"><strong>{current.name}</strong><span>{fileSize(current.sizeBytes)} · SHA {current.sha256.slice(0, 8)}</span></div>
+    <div className="file-name"><strong>{current.name}</strong><span>{fileSize(current.sizeBytes)}{fileTime(current.createdAt)} · SHA {current.sha256.slice(0, 8)}</span></div>
     {versions.length > 1 ? <select aria-label={file.name + ' 버전'} value={current.artifactVersionId}
       onChange={event => setPicked(event.target.value)}>{versions.map(version =>
       <option key={version.artifactVersionId} value={version.artifactVersionId}>v{version.version}</option>)}</select> : <span className="version">v{current.version}</span>}
@@ -112,12 +116,6 @@ function JobRow({ job, cancel, manual, retry }: { job: Job; cancel: (id: string)
     {active && <button className="text-button" onClick={() => cancel(job.id)}>취소</button>}
   </div>
 }
-function TaskCard({ task, edit }: { task: Task; edit: () => void }) {
-  return <button className="task-card" onClick={edit}>
-    <div className="task-top"><span>{task.assigneeName}</span><span className={'chip ' + task.status}>{statuses[task.status]}</span></div>
-    <strong>{task.title}</strong>{task.nextAction && <div className="next-action"><span>다음 할 일</span>{task.nextAction}</div>}
-  </button>
-}
 function Login({ ready, enter }: { ready: boolean; enter: (user: User) => void }) {
   return <main className="login"><div className="login-panel"><Brand/><h1>로그인</h1>
     {ready ? <Form submit="작업실 열기" onSubmit={async data => {
@@ -130,7 +128,7 @@ function Login({ ready, enter }: { ready: boolean; enter: (user: User) => void }
   </div></main>
 }
 type WindowName = 'project' | 'room' | 'members' | 'task' | 'manual' | 'notifications' | 'policy' | 'version' | 'source' | 'image' | 'edit' | 'delete' | 'minutes'
-type DialogState = { type: WindowName; job?: Job; task?: Task; file?: FileVersion; projectId?: string; message?: Message }
+type DialogState = { type: WindowName; job?: Job; task?: Task; file?: FileVersion; projectId?: string; message?: Message; verified?: Message[] }
 const titles: Record<WindowName, string> = {
   project: '프로젝트 만들기', room: '방 만들기', members: '참여 에이전트', task: '작업 카드',
   manual: '수동 전달', notifications: '알림 설정', policy: '실행 정책', version: '수정본 올리기',
@@ -187,6 +185,26 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [loadingOlder, setLoadingOlder] = useState(false)
   const historyRequest = useRef<AbortController | null>(null)
   const roomRequest = useRef(0)
+  const workspaceRequest = useRef(0)
+  const olderRequests = useRef(requestFence())
+  const exportRequest = useRef<AbortController | null>(null)
+  const [verifying, setVerifying] = useState(false)
+  const [invalidSelection, setInvalidSelection] = useState(false)
+  const stopExport = useCallback(() => {
+    exportRequest.current?.abort()
+    exportRequest.current = null
+    setVerifying(false)
+  }, [])
+  const invalidatePages = useCallback(() => {
+    roomRequest.current++
+    olderRequests.current.reset()
+    historyRequest.current?.abort()
+    historyRequest.current = null
+    setLoadingOlder(false)
+    stopExport()
+    setPages(resetPages())
+    setDialog(current => current?.type === 'minutes' ? undefined : current)
+  }, [stopExport])
   const [drawer, setDrawer] = useState<'nav' | 'info' | null>(null)
   const [dialog, setDialog] = useState<DialogState>()
   const [online, setOnline] = useState(false)
@@ -196,10 +214,12 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [mentions, setMentions] = useState<string[]>([])
   const [attached, setAttached] = useState<FileVersion[]>([])
   const [replyTo, setReplyTo] = useState<Message>()
+  const [skipAuthor, setSkipAuthor] = useState(false)
   const [showMention, setShowMention] = useState(false)
   const [showEmoji, setShowEmoji] = useState(false)
   const [reactionPicker, setReactionPicker] = useState<string>()
   const [selection, setSelection] = useState<Set<string>>()
+  const [rangeSelected, setRangeSelected] = useState(false)
   const selecting = useRef(false)
   selecting.current = selection !== undefined
   const [busy, setBusy] = useState(false)
@@ -209,27 +229,47 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const pickFiles = useRef<HTMLInputElement>(null)
   const scroll = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
+  const [showLatest,setShowLatest] = useState(false)
+  function trackEnd(node: HTMLDivElement) {
+    stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+    setShowLatest(!stick.current)
+  }
+  function jumpLatest() {
+    historyRequest.current?.abort()
+    stick.current = true
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
+    setShowLatest(false)
+  }
   const composer = useRef<HTMLTextAreaElement>(null)
   const latestRoom = useRef(roomId)
   const earlierMessages = useRef(earlier?.messages)
   earlierMessages.current = earlier?.messages
   latestRoom.current = roomId
   const room = workspace?.rooms.find(room => room.id === roomId)
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSelection(undefined)
     setDialog(current => current?.type === 'minutes' ? undefined : current)
   }, [roomId, tab])
+  useLayoutEffect(() => {
+    stopExport()
+    setInvalidSelection(false)
+    return () => { exportRequest.current?.abort() }
+  }, [roomId, tab, selection, stopExport])
+  useLayoutEffect(() => {
+    return () => { exportRequest.current?.abort() }
+  }, [dialog])
   const project = workspace?.projects.find(project => project.id === room?.projectId)
   const report = useCallback((error: unknown) => {
     if (error instanceof ApiError && error.status === 401) { logout(); return }
     setError(errorText(error))
   }, [logout])
   const refreshOlderMessage = useCallback(async (forRoom: string, id: string) => {
-    if (!earlierMessages.current?.some(message => message.id === id || message.replyToId === id)) return
+    if (latestRoom.current !== forRoom || !earlierMessages.current?.some(message => message.id === id || message.replyToId === id)) return
+    const current = olderRequests.current.begin(id)
     const message = await api<Message>('/rooms/' + forRoom + '/messages/' + id)
-    if (latestRoom.current !== forRoom) return
+    if (latestRoom.current !== forRoom || !current()) return
     setPages(state => {
-      if (!state.earlier) return state
+      if (!state.earlier || !current() || latestRoom.current !== forRoom) return state
       const messages = state.earlier.messages.map(item => item.id === id ? message
         : item.replyToId === id ? { ...item, replyTo: { id, senderName: message.senderName, body: message.body.slice(0, 160), deleted: Boolean(message.deletedAt) } }
           : item)
@@ -237,7 +277,9 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     })
   }, [])
   const loadWorkspace = useCallback(async () => {
+    const request = ++workspaceRequest.current
     const result = await api<Workspace>('/workspace')
+    if (request !== workspaceRequest.current) return
     cursor.current ??= result.cursor
     setWorkspace(result)
     setRoomId(active => result.rooms.some(room => room.id === active) ? active : result.rooms[0]?.id ?? '')
@@ -245,28 +287,32 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const loadRoom = useCallback(async (id: string, signal?: AbortSignal) => {
     if (!id || latestRoom.current !== id) return
     const request = ++roomRequest.current
-    const result = await api<Thread>('/rooms/' + id + '/messages', { signal })
+    const result = await api<Thread>('/rooms/' + id + '/messages?files=recent', { signal })
     if (!signal?.aborted && latestRoom.current === id && roomRequest.current === request) {
       // An arriving message can displace the first checked row, including
       // when the room crosses the first 100-message page boundary.
       const retainPage = selecting.current
-      setPages(state => withLatest(state.earlier ?? (retainPage && state.thread
-        ? { before: state.thread.before, messages: [] } : undefined), state.thread, result))
+      setPages(state => request !== roomRequest.current || latestRoom.current !== id || signal?.aborted ? state
+        : withLatest(state.earlier ?? (retainPage && state.thread
+          ? { before: state.thread.before, messages: [] } : undefined), state.thread, result))
     }
   }, [])
   useEffect(() => { void loadWorkspace().catch(report) }, [loadWorkspace, report])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController()
-    setPages({}); setLoadingOlder(false); setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined)
+    invalidatePages(); setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined)
     setShowEmoji(false); setReactionPicker(undefined)
     setShowMention(false); messageKey.current = undefined; stick.current = true
     void loadRoom(roomId, controller.signal).catch(error => { if (!controller.signal.aborted) report(error) })
     return () => {
       controller.abort()
+      roomRequest.current++
+      olderRequests.current.reset()
+      exportRequest.current?.abort()
       historyRequest.current?.abort()
       historyRequest.current = null
     }
-  }, [roomId, loadRoom, report])
+  }, [roomId, loadRoom, report, invalidatePages])
   const mounted = !!workspace
   useEffect(() => {
     if (!mounted) return
@@ -278,20 +324,31 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     }
     const connect = () => {
       source?.close()
-      source = new EventSource('/api/v1/events?after=' + (cursor.current ?? '0'))
-      source.onopen = () => { setOnline(true); refresh() }
-      source.onerror = () => setOnline(false)
-      source.onmessage = event => {
+      const connection = new EventSource('/api/v1/events?after=' + (cursor.current ?? '0'))
+      source = connection
+      connection.onopen = () => { if (source === connection) { setOnline(true); refresh() } }
+      connection.onerror = () => { if (source === connection) setOnline(false) }
+      connection.onmessage = event => {
+        if (source !== connection) return
         cursor.current = event.lastEventId
         const data = JSON.parse(event.data) as { roomId: string; type: string; subjectId: string }
         if (data.type === 'room.updated') void loadWorkspace().catch(report)
         if (data.roomId === latestRoom.current && data.type === 'message.updated') {
+          stopExport()
+          setDialog(current => current?.type === 'minutes' ? undefined : current)
+          if (historyRequest.current) {
+            historyRequest.current.abort()
+            historyRequest.current = null
+            setLoadingOlder(false)
+          }
           void refreshOlderMessage(data.roomId, data.subjectId).catch(report)
         }
         if (data.roomId === latestRoom.current) refresh()
       }
-      source.addEventListener('resync', event => {
+      connection.addEventListener('resync', event => {
+        if (source !== connection) return
         cursor.current = (event as MessageEvent).lastEventId
+        invalidatePages()
         void loadWorkspace().catch(report); refresh()
       })
     }
@@ -302,13 +359,34 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     connect()
     document.addEventListener('visibilitychange', wake)
     return () => {
-      source?.close(); clearTimeout(scheduled); clearInterval(poll); document.removeEventListener('visibilitychange', wake)
+      source?.close(); source = undefined; clearTimeout(scheduled); clearInterval(poll); document.removeEventListener('visibilitychange', wake)
     }
-  }, [mounted, loadRoom, loadWorkspace, refreshOlderMessage, report])
+  }, [mounted, loadRoom, loadWorkspace, refreshOlderMessage, report, invalidatePages, stopExport])
+  useLayoutEffect(() => {
+    const node = scroll.current
+    if (tab !== 'chat' || !node) return
+    if (stick.current) node.scrollTop = node.scrollHeight
+    trackEnd(node)
+  }, [thread, tab, roomId])
   useEffect(() => {
-    if (tab === 'chat' && scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [thread, tab])
+    const node = scroll.current
+    if (tab !== 'chat' || !node) return
+    const observer = new ResizeObserver(() => {
+      if (stick.current) node.scrollTop = node.scrollHeight
+      trackEnd(node)
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [tab])
+  useEffect(() => {
+    if (tab === 'tasks' && scroll.current) scroll.current.scrollTop = 0
+  }, [roomId, tab])
   function selectRoom(id: string) {
+    if (id !== latestRoom.current) {
+      latestRoom.current = id
+      invalidatePages()
+      setSelection(undefined)
+    }
     setRoomId(id); setTab('chat'); setDrawer(null)
     linkedMessage.current = null
     const url = new URL(location.href)
@@ -322,7 +400,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       for (const file of files) {
         const request = await uploadFile(forRoom, file)
         const uploaded = await request.finalize()
-        if (latestRoom.current === forRoom) setAttached(list => [...list, uploaded].slice(0, 20))
+        if (latestRoom.current === forRoom) {
+          messageKey.current = undefined
+          setAttached(list => [...list, uploaded].slice(0, 20))
+        }
       }
       await loadRoom(forRoom)
     } catch (error) { report(error) } finally { setBusy(false) }
@@ -330,16 +411,16 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if ((!draft.trim() && !attached.length) || busy) return
-    const commentOnly = replyTo && !mentions.length && new FormData(event.currentTarget).has('commentOnly')
+    const commentOnly = replyTo && skipAuthor
     setBusy(true); setError('')
-    messageKey.current ??= crypto.randomUUID()
+    const sentKey = messageKey.current ??= crypto.randomUUID()
     try {
       await api('/rooms/' + roomId + '/messages', { method: 'POST', data: {
-        clientMsgId: messageKey.current, body: draft, mentionAgentIds: mentions,
+        clientMsgId: sentKey, body: draft, mentionAgentIds: mentions,
         attachments: attached.map(file => file.artifactVersionId), replyToId: replyTo?.id,
         autoCall: commentOnly ? false : undefined,
       } })
-      if (roomId === latestRoom.current) {
+      if (roomId === latestRoom.current && messageKey.current === sentKey) {
         setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined); messageKey.current = undefined; stick.current = true
       }
       await loadRoom(roomId)
@@ -358,7 +439,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       const previousHeight = scroll.current?.scrollHeight ?? 0
       stick.current = false
       setPages(state => {
-        if (!state.thread) return state
+        if (!state.thread || controller.signal.aborted || latestRoom.current !== roomId) return state
         if (state.earlier) {
           if (state.earlier.before !== before) return state
           return { ...state, earlier: { before: page.before, messages: [...page.messages, ...state.earlier.messages] } }
@@ -366,7 +447,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         return earlier ? state : withLatest(page, thread, state.thread)
       })
       requestAnimationFrame(() => {
-        if (latestRoom.current === roomId && scroll.current) scroll.current.scrollTop += scroll.current.scrollHeight - previousHeight
+        if (!controller.signal.aborted && latestRoom.current === roomId && scroll.current) scroll.current.scrollTop += scroll.current.scrollHeight - previousHeight
       })
     } catch (error) {
       if (!controller.signal.aborted) report(error)
@@ -375,7 +456,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     }
   }
   function retry(message: Message, job: Job) {
-    setDraft(message.body); setMentions([job.agentId]); setAttached(message.attachments); setReplyTo(message)
+    setDraft(message.body); setMentions([job.agentId]); setAttached(message.attachments); setReplyTo(message); setSkipAuthor(true)
     messageKey.current = undefined; setTab('chat'); composer.current?.focus()
   }
   const openSource = useCallback(async (id: string) => {
@@ -418,19 +499,50 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       await Promise.all([loadRoom(forRoom), refreshOlderMessage(forRoom, message.id)])
     } catch (error) { report(error) }
   }
+  const shared = useFilePages(roomId, tab === 'files' ? thread : undefined)
+  const groups = new Map<string,FileVersion[]>()
+  for (const file of shared.files) {
+    const group = groups.get(file.artifactId)
+    if (group) group.push(file)
+    else groups.set(file.artifactId,[file])
+  }
   const { files: fileGroups, byMessage, byTask, pending } = useMemo(() => indexThread(thread), [thread])
   const ordered = useMemo(() => timelineRows(earlier?.messages, thread?.messages), [earlier?.messages, thread?.messages])
   const visibleMessages = useMemo(() => new Map(ordered.map(({ message }) => [message.id, message])), [ordered])
   const messages = useMemo(() => ordered.map(row => row.message), [ordered])
   const selected = useMemo(() => selection ? selectedMessages(messages, selection) : [], [messages, selection])
-  const missingSelection = selection && selected.length < selection.size
+  const missingSelection = invalidSelection || (selection && selected.length !== selection.size)
+  const scope = reviewRange(room?.title ?? '', selected, messages, rangeSelected)
+  function verifyExport(use: (fresh: Message[]) => void) {
+    if (!selection || !selected.length || missingSelection || latestRoom.current !== roomId || tab !== 'chat') return
+    exportRequest.current?.abort()
+    const controller = new AbortController()
+    exportRequest.current = controller
+    const current = () => !controller.signal.aborted && exportRequest.current === controller && latestRoom.current === roomId
+    setVerifying(true)
+    void verifiedSelection(selected, id => api<Message>('/rooms/' + roomId + '/messages/' + id,
+      { signal: controller.signal }), current).then(fresh => {
+      if (!fresh || !current()) return
+      use(fresh)
+    }).catch(error => {
+      if (!current()) return
+      setDialog(value => value?.type === 'minutes' ? undefined : value)
+      if ((error instanceof ApiError && error.status === 404) || (error instanceof Error && error.message === selectionChanged)) {
+        setInvalidSelection(true)
+      } else report(error)
+    }).finally(() => {
+      if (exportRequest.current === controller) { exportRequest.current = null; setVerifying(false) }
+    })
+  }
   function startSelection(id?: string) {
     setReactionPicker(undefined)
     setShowMention(false)
     setShowEmoji(false)
+    setRangeSelected(false)
     setSelection(new Set(id ? [id] : []))
   }
   function toggleSelection(id: string) {
+    setRangeSelected(false)
     setSelection(current => {
       const next = new Set(current)
       if (!next.delete(id)) next.add(id)
@@ -438,12 +550,36 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     })
   }
   const agentNames = useMemo(() => new Map((workspace?.agents ?? []).map(agent => [agent.id, agent.name])), [workspace?.agents])
+  const directAuthor = replyTo?.senderType === 'agent' ? thread?.agents.find(a => a.id === replyTo.senderId) : undefined
+  const canCallAuthor = directAuthor?.enabled && directAuthor.canPost !== 0 && !replyTo?.deletedAt
   const displayName = (message: Message) => (message.senderType === 'agent' ? agentNames.get(message.senderId) : undefined) ?? message.senderName
   const taskEdit = (task: Task) => setDialog({ type: 'task', task })
   const cancel = (id: string) => void api('/jobs/' + id + '/cancel', { method: 'POST' }).then(() => loadRoom(roomId)).catch(report)
   const manual = (job: Job) => setDialog({ type: 'manual', job })
   const close = () => setDialog(undefined)
   const taskRows = thread?.tasks ?? []
+  const related = useMemo(() => {
+    const byMessage = new Map<string, Task[]>()
+    for (const task of thread?.tasks ?? []) {
+      for (const id of [task.sourceMessageId, task.resultMessageId]) {
+        if (id) byMessage.set(id, [...(byMessage.get(id) ?? []), task])
+      }
+    }
+    return byMessage
+  }, [thread?.tasks])
+  const selectedTask = taskRows.find(t => t.id === dialog?.task?.id) ?? dialog?.task
+  const finishWork = async () => {
+    await loadRoom(roomId)
+    if (latestRoom.current !== roomId) return
+    close(); setDrawer(null); setTab('tasks')
+    if (scroll.current) scroll.current.scrollTop = 0
+  }
+  const update = workspace?.serverVersion && workspace.serverVersion !== manifest.version &&
+    <div className="banner" role="status">새 버전이 있습니다.
+      <button type="button" onClick={() => {
+        if (confirm('새로고침하면 작성 중인 내용이 사라집니다. 계속할까요?')) location.reload()
+      }}>새로고침</button>
+    </div>
   return <div className="workspace">
     {drawer && <button className="scrim" aria-label="패널 닫기" onClick={() => setDrawer(null)}/>}
     <aside className={'sidebar ' + (drawer === 'nav' ? 'shown' : '')}>
@@ -458,6 +594,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
             <button className={'nav-button ' + (item.id === roomId && tab !== 'home' ? 'current' : '')} key={item.id} onClick={() => selectRoom(item.id)}>
               {item.kind === 'dm' ? <MessageSquare size={16}/> : <Hash size={16}/>}<span>{item.title}</span></button>)}
         </div>)}
+        <a className="nav-button memory-link" href="/memory"><Files size={16}/>비서 기억 저장소</a>
         <div className="nav-heading"><span>에이전트</span></div>
         {workspace?.agents.map(item => <div className="nav-agent" key={item.id}>
           <span className={'status ' + item.status}><i/></span><span>{item.name}</span><small>{modes[item.mode]}{item.verification === 'mock' && ' · mock'}</small>
@@ -474,7 +611,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         <button className="icon mobile" onClick={() => setDrawer('nav')} aria-label="프로젝트 메뉴"><Menu size={21}/></button>
         <div className="grow"><div className="breadcrumb">{tab !== 'home' && project ? project.name : 'Agent Workspace'}</div>
           <h1>{tab === 'home' ? '대시보드' : room ? <><Hash size={19}/>{room.title}</> : '개인 작업실'}</h1></div>
-        <button className="policy-button" onClick={() => setDialog({ type: 'policy' })}><LockKeyhole size={14}/><span>검토 전용</span></button>
+        <button className="policy-button" aria-label="실행 정책" onClick={() => setDialog({ type: 'policy' })}><LockKeyhole size={14}/><span>실행 정책</span></button>
         <button className="icon inspector-toggle" aria-label="참여 에이전트 패널" onClick={() => setDrawer('info')}><PanelRight size={21}/></button>
       </header>
       {room && tab !== 'home' && <nav className="tabs" aria-label="방 메뉴">
@@ -482,7 +619,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
           const TabIcon = Icon as typeof Files
           return <button className={tab === key ? 'active' : ''} key={String(key)} onClick={() => setTab(String(key))}>
             <TabIcon size={15}/>{String(title)}{key === 'tasks' && taskRows.length > 0 && <small>{taskRows.length}</small>}
-            {key === 'files' && fileGroups.size > 0 && <small>{fileGroups.size}</small>}</button>
+            {key === 'files' && fileGroups.size > 0 && <small>{fileGroups.size}{thread?.fileNext ? '+' : ''}</small>}</button>
         })}
         {tab === 'chat' && <button className="export-toggle" aria-label="대화 저장" title="대화 저장 및 회의록 요약"
           disabled={!thread || !messages.some(hasText)} aria-pressed={!!selection}
@@ -490,12 +627,12 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
           <ListChecks size={17}/><span>대화 저장</span>
         </button>}
       </nav>}
+      {!dialog && update}
       {!online && mounted && <div className="banner" role="status"><WifiOff size={15}/> 실시간 연결을 복구하고 있습니다.</div>}
       {error && <div className="banner error" role="alert">{error}<button className="icon" aria-label="오류 닫기" onClick={() => setError('')}><X size={16}/></button></div>}
       {notice && <div className="banner" role="status">{notice}<button className="icon" aria-label="알림 닫기" onClick={() => setNotice('')}><X size={16}/></button></div>}
       <div className="content" ref={scroll} onScroll={event => {
-        const node = event.currentTarget
-        stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100
+        if (tab === 'chat') trackEnd(event.currentTarget)
       }}>
         {!workspace && <Empty>작업실을 불러오는 중입니다…</Empty>}
         {workspace && (tab === 'home' || !room) && <div className="room-list"><div className="section-title">
@@ -530,12 +667,14 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
                 {message.editedAt && !message.deletedAt && <span className="secondary">수정됨</span>}
                 {selection && hasText(message) && <button className="text-button range-select"
                   title="선택을 이 글부터 현재 마지막 글까지로 바꿉니다"
-                  onClick={() => setSelection(selectFrom(messages, message.id))}><ArrowDownToLine size={14}/>여기부터 끝까지</button>}
+                  onClick={() => { setRangeSelected(true); setSelection(selectFrom(messages, message.id)) }}><ArrowDownToLine size={14}/>여기부터 끝까지</button>}
                 {!selection && message.senderType !== 'system' && !message.deletedAt && <div className="message-actions">
+                  <button className="icon" aria-label="이 글로 작업 만들기" title="이 글로 작업 만들기"
+                    onClick={() => setDialog({ type: 'task', message })}><ClipboardList size={15}/></button>
                   <button className="icon" aria-label="이모지 반응 추가" aria-expanded={reactionPicker === message.id}
                     onClick={() => setReactionPicker(id => id === message.id ? undefined : message.id)}><Smile size={15}/></button>
                   <button className="icon" aria-label="메시지에 답글" onClick={() => {
-                    messageKey.current = undefined; setReplyTo(message); composer.current?.focus()
+                    messageKey.current = undefined; setReplyTo(message); setSkipAuthor(false); composer.current?.focus()
                   }}><Reply size={15}/></button>
                   {message.senderType === 'user' && message.senderId === account.id && <>
                     <button className="icon" aria-label="글 수정" onClick={() => setDialog({ type: 'edit', message })}><Pencil size={14}/></button>
@@ -558,30 +697,39 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
                       onClick={() => void reactTo(message, emoji)}>{emoji}{reaction && <span>{reaction.count}</span>}</button>
                   })}
                 </div>}
+                {related.get(message.id)?.map(task => <button key={task.id} className="work-link" onClick={()=>taskEdit(task)}>
+                  <ClipboardList size={14}/><span>{task.title}</span><b>{workLabel(task)}</b></button>)}
                 {byMessage.get(message.id)?.map(job =>
                   <JobRow key={job.id} job={job} cancel={cancel} manual={manual} retry={() => retry(message, job)}/>)}</div>
             </article>
           </div>)}</>}
-        {room && thread && tab === 'tasks' && <>
-          <div className="section-title"><h2>작업 카드</h2><button className="primary" onClick={() => setDialog({ type: 'task' })}><Plus size={16}/> 새 작업</button></div>
-          {taskRows.length ? <div className="task-grid">{taskRows.map(task => <div key={task.id}>
-            <TaskCard task={task} edit={() => taskEdit(task)}/>
-            {byTask.get(task.id)?.map(job => <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}
-          </div>)}</div> : <Empty>등록된 작업 카드가 없습니다.</Empty>}</>}
+        {room && thread && tab === 'tasks' && <WorkBoard key={room.id} tasks={taskRows} edit={taskEdit}
+          create={()=>setDialog({ type: 'task' })} extra={task=>byTask.get(task.id)?.map(job =>
+            <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}/>}
         {room && thread && tab === 'files' && <>
           <div className="section-title"><h2>공유 파일</h2><button className="primary" disabled={busy} onClick={() => pickFiles.current?.click()}><Plus size={16}/> 파일 올리기</button></div>
-          {!fileGroups.size && <Empty>이 방에 공유된 파일이 없습니다.</Empty>}
-          <div className="file-list">{Array.from(fileGroups.values(), versions => <FileCard key={versions[0].artifactId}
+          <p className="file-period">{shared.expanded ? '이전 파일 포함' : '최근 24시간'} · 파일 {groups.size}개 · {shared.files.length}개 버전</p>
+          {!groups.size && <Empty>{thread.fileNext ? '최근 24시간에 공유된 파일이 없습니다.' : '이 방에 공유된 파일이 없습니다.'}</Empty>}
+          <div className="file-list">{Array.from(groups.values(), versions => <FileCard key={versions[0].artifactId}
             file={versions[0]} versions={versions} revise={file => setDialog({ type: 'version', file })}
-            attach={file => { setAttached(list => Array.from(new Map([...list, file].map(item => [item.artifactVersionId, item])).values()).slice(0, 20)); setTab('chat') }}/>)}</div></>}
+            attach={file => {
+              messageKey.current = undefined
+              setAttached(list => Array.from(new Map([...list, file].map(item => [item.artifactVersionId, item])).values()).slice(0, 20))
+              setTab('chat')
+            }}/>)}</div>
+          {shared.controls}</>}
       </div>
+      {room && tab === 'chat' && showLatest && <div className="jump-latest">
+        <button type="button" onClick={jumpLatest}><ArrowDownToLine size={16}/>맨 끝 글로</button>
+      </div>}
       <input type="file" multiple ref={pickFiles} hidden onChange={event => {
         const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''
         if (files.length) void addFiles(files)
       }}/>
-      {room && tab === 'chat' && selection && <ExportBar title={room.title} messages={selected}
-        missing={!!missingSelection} clear={() => setSelection(new Set())} close={() => setSelection(undefined)}
-        summarize={() => setDialog({ type: 'minutes' })}/>}
+      {room && tab === 'chat' && selection && <ExportBar title={room.title} messages={selected} scope={scope}
+        missing={!!missingSelection} verify={verifyExport} verifying={verifying}
+        clear={() => setSelection(new Set())} close={() => setSelection(undefined)}
+        summarize={verified => setDialog({ type: 'minutes', verified })}/>}
       {room && tab === 'chat' && <form hidden={!!selection} className="composer" onSubmit={event => void send(event)}>
         {showEmoji && <div className="emoji-list" aria-label="기본 이모지">
           {chatEmoji.map(emoji => <button key={emoji} type="button" aria-label={emoji + ' 입력'} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
@@ -600,10 +748,15 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
             <Reply size={15}/><span>{displayName(replyTo)}에게 답글</span>
             <button className="icon" type="button" aria-label="답글 취소"
               onClick={() => { setReplyTo(undefined); messageKey.current = undefined }}><X size={15}/></button>
-            <label className="comment-only" hidden={mentions.length > 0}>
-              <input type="checkbox" name="commentOnly" disabled={busy || mentions.length > 0}
-                onChange={() => { messageKey.current = undefined }}/>호출 없이 답글
-            </label>
+            {replyTo.senderType === 'agent' && !canCallAuthor && <span>작성자 호출 불가</span>}
+            {canCallAuthor && !skipAuthor && !mentions.includes(replyTo.senderId) &&
+              <span className="chip">자동 호출 @{replyTo.senderId}</span>}
+            {(!mentions.length || (canCallAuthor && !mentions.includes(replyTo.senderId))) &&
+              <label className="comment-only">
+                <input type="checkbox" name="commentOnly" disabled={busy} checked={skipAuthor}
+                  onChange={event => { setSkipAuthor(event.target.checked); messageKey.current = undefined }}/>
+                {mentions.length ? '선택한 비서만 호출' : '호출 없이 답글'}
+              </label>}
           </div>}
           {(mentions.length > 0 || attached.length > 0) && <div className="selections">
             {mentions.map(id => <button type="button" className="chip selection" key={id} onClick={() => {
@@ -641,13 +794,15 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       }}/>}
       <section className="inspector-section"><div className="section-title"><h2><ClipboardList size={16}/> 작업 현황</h2>
         {room && <button className="text-button" onClick={() => { setTab('tasks'); setDrawer(null) }}>전체 보기</button>}</div>
-        {taskRows.length ? taskRows.slice(0, 4).map(task => <TaskCard key={task.id} task={task} edit={() => taskEdit(task)}/>)
+        {taskRows.length ? taskRows.slice(0, 4).map(task => <WorkCard key={task.id} task={task} edit={taskEdit}/>)
           : <p className="secondary">등록된 작업이 없습니다.</p>}</section>
       <button className="policy-card" onClick={() => setDialog({ type: 'policy' })}><CircleHelp size={17}/><span><strong>실행 정책</strong>
         <span className="secondary">선택한 에이전트에게 검토·작성을 요청합니다.</span></span></button>
     </aside>
     {dialog && <Modal title={titles[dialog.type]} close={close}>
-      {dialog.type === 'minutes' && room && <Minutes title={room.title} messages={selected} missing={!!missingSelection}
+      {update}
+      {dialog.type === 'minutes' && room && dialog.verified && <Minutes title={room.title} messages={dialog.verified} scope={scope}
+        missing={!!missingSelection} verify={verifyExport} verifying={verifying}
         jump={id => { close(); requestAnimationFrame(() => void openSource(id)) }}/>}
       {dialog.type === 'source' && dialog.message && <div className="source-message">
         <strong>{dialog.message.senderName}</strong>
@@ -682,19 +837,19 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         await api('/rooms/' + roomId + '/members', { method: 'PUT', data: { agentIds: data.getAll('agents') } })
         await loadRoom(roomId); close()
       }}><MemberFields list={workspace?.agents ?? []} selected={thread?.agents.map(agent => agent.id)}/></Form>}
-      {dialog.type === 'task' && <Form submit={dialog.task ? '저장' : '작업 만들기'} onSubmit={async data => {
-        const nextAction = String(data.get('nextAction'))
-        const path = '/rooms/' + roomId + '/tasks'
-        if (dialog.task) await api(path + '/' + dialog.task.id, { method: 'PATCH', data: { status: data.get('status'), nextAction } })
-        else await api(path, { method: 'POST', key: crypto.randomUUID(), data: { title: data.get('title'), nextAction,
-          assigneeId: data.get('assignee') || null, attachments: attached.map(file => file.artifactVersionId) } })
-        await loadRoom(roomId); setTab('tasks'); close()
-      }}>{dialog.task ? <><h3>{dialog.task.title}</h3><label className="field"><span>상태</span><select name="status" defaultValue={dialog.task.status}>
-        {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></>
-        : <><Field label="작업 이름" name="title" required maxLength={300}/><label className="field"><span>담당</span><select name="assignee">
-          <option value="">{account.displayName}</option>{thread?.agents.filter(agent => agent.enabled).map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select></label></>}
-        <label className="field"><span>다음 할 일</span><textarea name="nextAction" rows={3} defaultValue={dialog.task?.nextAction ?? ''} maxLength={500}/></label></Form>}
+      {dialog.type === 'task' && thread && !selectedTask && <WorkEditor roomId={roomId} thread={thread}
+        user={account} attached={attached} source={dialog.message} done={finishWork}/>}
+      {dialog.type === 'task' && selectedTask && (selectedTask.permission
+        ? <WorkDetail key={selectedTask.id} task={selectedTask} roomId={roomId} done={finishWork}
+          openCard={id=>{const target=taskRows.find(t=>t.id===id);if(target) taskEdit(target)}} jump={id=>{
+          close(); setDrawer(null); setTab('chat'); stick.current=false; requestAnimationFrame(()=>void openSource(id))
+        }}/>
+        : <Form submit="저장" onSubmit={async data => {
+          await api('/rooms/'+roomId+'/tasks/'+selectedTask.id, { method:'PATCH', data:{status:data.get('status'),nextAction:data.get('nextAction')} })
+          await finishWork()
+        }}><h3>{selectedTask.title}</h3><label className="field"><span>상태</span><select name="status" defaultValue={selectedTask.status}>
+          {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+          <label className="field"><span>다음 할 일</span><textarea name="nextAction" rows={3} defaultValue={selectedTask.nextAction ?? ''} maxLength={500}/></label></Form>)}
       {dialog.type === 'manual' && dialog.job && <Form submit="결과 대신 올리기" onSubmit={async data => {
         const file = data.get('file') as File
         const attachments = file.size ? [(await (await uploadFile(roomId, file)).finalize()).artifactVersionId] : []
@@ -712,7 +867,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       {dialog.type === 'version' && dialog.file &&
         <Revision roomId={roomId} file={dialog.file} done={async () => { await loadRoom(roomId); close() }}/>}
       {dialog.type === 'notifications' && <Notifications/>}
-      {dialog.type === 'policy' && <p>작업실은 모든 에이전트 요청을 읽기 전용으로 표시합니다. 에이전트의 외부 시스템 접근 권한은 실행 환경에서 제한해야 합니다. 에이전트 응답에 포함된 @ 호출은 새 실행을 만들지 않습니다.</p>}
+      {dialog.type === 'policy' && <p>작업 카드에서 검토·답변, 파일 제작, 외부 작업 초안을 선택합니다. 원글과 첨부는 참고 자료입니다. 결과 승인은 카드만 완료하며 외부 발송, 푸시, 배포를 실행하지 않습니다. 비서의 외부 접근 권한은 각 실행 환경에서 제한하세요.</p>}
     </Modal>}
   </div>
 }
@@ -749,6 +904,7 @@ function App() {
   useEffect(begin, [begin])
   if (failure) return <main className="login"><div className="login-panel"><Brand/><p className="error" role="alert">{failure}</p>
     <button className="primary" onClick={begin}>다시 연결</button></div></main>
+  if (account && location.pathname === '/memory') return <MemoryOverview/>
   return account ? <WorkspaceView account={account} logout={begin}/> : <Login ready={ready} enter={setAccount}/>
 }
 createRoot(document.getElementById('root')!).render(<App/>)

@@ -76,10 +76,11 @@ async function selectUpload(db: Db | typeof pool, principal: Principal, uploadId
 async function authorizeUpload(db: Db | typeof pool, principal: Principal, upload: Upload, token: unknown, lock = false) {
   if (principal.type === 'agent') {
     const scope = upload.job_run_id ? 'agent:run' : 'agent:post'
-    if (!principal.scopes.includes(scope)) throw new Problem(403, 'forbidden_scope')
+    if (!principal.scopes.includes(scope) && !(upload.job_run_id && principal.scopes.includes('agent:review'))) throw new Problem(403, 'forbidden_scope')
     if (upload.job_run_id) {
       const access = await runFor(db, principal, upload.job_run_id, token, lock)
       active(access.run)
+      if (access.run.constraints_json.work?.permission === 'read_only') throw new Problem(403, 'upload_forbidden')
       if (access.run.status === 'cancel_requested' || access.run.timed_out) throw new Problem(409, 'cancel_requested')
       if (!access.room.can_upload) throw new Problem(403, 'upload_forbidden')
       return access
@@ -129,13 +130,15 @@ export function fileRoutes(app: FastifyInstance) {
   app.addContentTypeParser('application/octet-stream', (_request, stream, done) => done(null, stream))
   for (const agentRoute of [false, true]) {
     const prefix = '/api/v1/' + (agentRoute ? 'agent/' : '') + 'uploads'
-    const identity = (req: FastifyRequest, reply: FastifyReply) => agentRoute ? agent(req, reply, ['agent:run', 'agent:post']) : user(req, reply)
+    const identity = (req: FastifyRequest, reply: FastifyReply) => agentRoute ? agent(req, reply, ['agent:run', 'agent:post','agent:review']) : user(req, reply)
     app.post(prefix, async (request, reply) => {
       const principal = await identity(request, reply)
       const submit = parse(strict({ ...uploadFields, roomId: uuid.optional(), runId: uuid.optional() }), request.body)
       if (submit.sizeBytes > maxUploadSize) throw new Problem(413, 'file_too_large')
       if (agentRoute ? !!submit.runId === !!submit.roomId : !submit.roomId || submit.runId) throw new Problem(400, 'invalid_request')
-      if (principal.type === 'agent' && !principal.scopes.includes(submit.runId ? 'agent:run' : 'agent:post')) {
+      if (principal.type === 'agent' && principal.scopes.includes('agent:review') &&
+          (!submit.runId || submit.mime !== 'text/markdown' || !submit.filename.endsWith('.md') || submit.sizeBytes > 262144)) throw new Problem(403,'forbidden_scope')
+      if (principal.type === 'agent' && !principal.scopes.includes(submit.runId ? 'agent:run' : 'agent:post') && !principal.scopes.includes('agent:review')) {
         throw new Problem(403, 'forbidden_scope')
       }
       const { name, mime } = validateFile(submit.filename, submit.mime)
@@ -144,6 +147,7 @@ export function fileRoutes(app: FastifyInstance) {
         if (submit.runId) {
           const access = await runFor(db, principal, submit.runId, request.headers['x-lease-token'], true)
           active(access.run)
+          if (access.run.constraints_json.work?.permission === 'read_only') throw new Problem(403, 'upload_forbidden')
           if (access.run.status === 'cancel_requested' || access.run.timed_out) throw new Problem(409, 'cancel_requested')
           roomId = access.room.id
         }
@@ -232,7 +236,13 @@ export function fileRoutes(app: FastifyInstance) {
         if (upload.declared_sha256 && upload.declared_sha256 !== upload.received_sha256) throw new Problem(422, 'checksum_mismatch')
         const artifactId = input.artifactId ?? id()
         if (input.artifactId) {
+          if (principal.type === 'agent' && principal.scopes.includes('agent:review')) throw new Problem(403,'forbidden_scope')
           const proactive = principal.type === 'agent' && !upload.job_run_id
+          // A work card can revise only the selected base version or an output of this run.
+          if (access.run?.constraints_json.work && !await first(db, `SELECT v.id FROM artifact_versions v
+            WHERE v.artifact_id=? AND v.version=? AND (v.job_run_id=? OR EXISTS
+              (SELECT 1 FROM job_inputs i WHERE i.job_id=? AND i.artifact_version_id=v.id))`,
+          [artifactId, input.baseVersion, upload.job_run_id, access.run.id])) throw missing()
           const allowed = proactive
             ? `EXISTS(SELECT 1 FROM artifact_versions v WHERE v.artifact_id=a.id AND v.version=1
                 AND v.created_by_type='agent' AND v.created_by_id=?)
@@ -306,13 +316,17 @@ export function fileRoutes(app: FastifyInstance) {
     return serveFile(req, reply, file, isChatImage(file.mime) && (req.query as { preview?: string }).preview === '1')
   })
   app.get('/api/v1/agent/runs/:runId/files/:versionId', async (req, reply) => {
-    const principal = await agent(req, reply, 'agent:run')
+    const principal = await agent(req, reply, ['agent:run','agent:review'])
     const { run } = await runFor(pool, principal, param(req, 'runId'), req.headers['x-lease-token'])
     active(run)
+    if (principal.scopes.includes('agent:review')) {
+      const approved=run.constraints_json.work?.followUp, version=param(req,'versionId')
+      if (!approved || (version!==approved.reportId && !approved.designs?.some(d=>d.id===version))) throw missing()
+    }
     const file = await first<StoredFile>(pool, `SELECT ${fileColumns},v.storage_key FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id
       WHERE v.id=? AND a.room_id=? AND a.deleted_at IS NULL AND
       (EXISTS(SELECT 1 FROM job_inputs i WHERE i.job_id=? AND i.artifact_version_id=v.id) OR
-      (v.created_by_type='agent' AND v.created_by_id=?))`, [param(req, 'versionId'), run.room_id, run.id, principal.id])
+      (? IS NULL AND v.created_by_type='agent' AND v.created_by_id=?))`, [param(req, 'versionId'), run.room_id, run.id, run.parent_job_id, principal.id])
     if (!file) throw missing()
     return serveFile(req, reply, file, false)
   })
@@ -322,4 +336,20 @@ export async function listFiles(roomId: string) {
     JOIN artifacts a ON a.id=v.artifact_id WHERE a.room_id=? AND a.deleted_at IS NULL
     ORDER BY a.created_at DESC, v.version DESC`, [roomId])
   return versions.map(fileData)
+}
+
+// The cursor is the first unseen version. Compare inside MariaDB to preserve microseconds.
+export async function filePage(roomId: string, start?: string) {
+  const anchor = start ? `JOIN artifact_versions pivot ON pivot.id=?
+    JOIN artifacts origin ON origin.id=pivot.artifact_id AND origin.room_id=a.room_id AND origin.deleted_at IS NULL` : ''
+  const range = start ? 'AND (v.created_at < pivot.created_at OR (v.created_at=pivot.created_at AND v.id<=pivot.id))' : ''
+  const page = await rows<Version & { recent: number }>(pool, `SELECT ${fileColumns},
+    (v.created_at > UTC_TIMESTAMP(6) - INTERVAL 24 HOUR) recent
+    FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id ${anchor}
+    WHERE a.room_id=? AND a.deleted_at IS NULL ${range}
+    ORDER BY v.created_at DESC,v.id DESC LIMIT 21`, start ? [start,roomId] : [roomId])
+  const boundary = start ? -1 : page.findIndex(v => !v.recent)
+  const count = boundary < 0 ? 20 : boundary
+  return { files: page.slice(0,count).map(({recent,...file}) => fileData(file)),
+    fileNext: page[count]?.artifactVersionId ?? null }
 }

@@ -20,6 +20,7 @@ const relations = `FROM owner_reply_notifications n
 
 // A relay replying to its own root cannot auto-call anyone (replyAgent skips self).
 // Match the actual addressee of that explicit call, including the exact run for /complete.
+// The root must have no jobs. It may have passive addresses for other readers.
 const reviewReply = `EXISTS (
   SELECT 1 FROM room_members relay
   JOIN jobs j ON j.room_id=relay.room_id AND j.created_by_type='agent' AND j.created_by_id=relay.principal_id
@@ -28,7 +29,7 @@ const reviewReply = `EXISTS (
   WHERE relay.room_id=r.id AND relay.principal_type='agent' AND relay.principal_id=a.id AND relay.can_post=1
     AND j.project_id=p.id AND j.kind='reply' AND j.source_message_id=m.reply_to_id
     AND j.assignee_agent_id=m.sender_id AND m.sender_id<>a.id
-    AND NOT EXISTS (SELECT 1 FROM message_mentions WHERE message_id=?)
+    AND NOT EXISTS (SELECT 1 FROM jobs root_job WHERE root_job.source_message_id=?)
     AND ((m.job_run_id IS NULL AND j.status IN ('queued','running','succeeded'))
       OR (j.status='succeeded' AND jr.id=m.job_run_id))
 )`
@@ -77,20 +78,26 @@ export function ownerNotificationRoutes(app: FastifyInstance) {
     const principal = await relayPrincipal(req, reply)
     const items = await rows<Notice>(pool, `SELECT ${fields} ${relations}
       AND n.delivery_id IS NULL ORDER BY n.created_at,n.message_id LIMIT 10`, [principal.id])
-    return { notifications: items.map(notification) }
+    const staleClaims = await rows<{ messageId: string; claimedAt: Date }>(pool, `SELECT n.message_id messageId,n.claimed_at claimedAt ${relations}
+      AND n.delivery_id IS NOT NULL AND n.receipt IS NULL
+      AND n.claimed_at<=UTC_TIMESTAMP(6)-INTERVAL 90 SECOND
+      ORDER BY n.claimed_at,n.message_id`, [principal.id])
+    return { notifications: items.map(notification), staleClaims }
   })
   app.put(prefix + '/:messageId/claim', async (req, reply) => {
     const principal = await relayPrincipal(req, reply)
     const messageId = param(req, 'messageId')
-    const { deliveryId } = parse(strict({ deliveryId: uuid }), req.body)
+    const { deliveryId, renewUnsent } = parse(strict({ deliveryId: uuid, renewUnsent: z.boolean().optional() }), req.body)
     return transaction(async db => {
       const item = await first<Delivery>(db, `SELECT ${fields},n.delivery_id deliveryId,n.receipt,
         ${remainingMs} remainingMs ${relations} AND n.message_id=? FOR UPDATE`, [principal.id, messageId])
       if (!item) throw missing()
       if (item.deliveryId && item.deliveryId !== deliveryId) throw new Problem(409, 'notification_claimed')
-      if (!item.deliveryId) {
-        await write(db, 'UPDATE owner_reply_notifications SET delivery_id=?,claimed_at=UTC_TIMESTAMP(6) WHERE message_id=?',
-          [deliveryId, messageId])
+      if (!item.deliveryId || (renewUnsent === true && item.deliveryId === deliveryId && item.receipt === null &&
+          item.remainingMs !== null && Number(item.remainingMs) <= 0)) {
+        await write(db, `UPDATE owner_reply_notifications SET delivery_id=?,claimed_at=UTC_TIMESTAMP(6)
+          WHERE message_id=? AND receipt IS NULL AND (delivery_id IS NULL OR
+            (delivery_id=? AND claimed_at<=UTC_TIMESTAMP(6)-INTERVAL 90 SECOND))`, [deliveryId, messageId, deliveryId])
         item.remainingMs = (await first<{ remainingMs: bigint }>(db, `SELECT ${remainingMs} remainingMs
           FROM owner_reply_notifications n WHERE n.message_id=?`, [messageId]))!.remainingMs
       }

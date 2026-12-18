@@ -1,4 +1,6 @@
 import type { Message } from './api.js'
+import { oneLine, reviewNotice, source, timestamp } from '../shared/transcript.js'
+export { speaker, timestamp } from '../shared/transcript.js'
 
 export const hasText = (message: Message) => !message.deletedAt && message.body.trim().length > 0
 
@@ -13,14 +15,27 @@ export function selectedMessages(messages: Message[], selected: Set<string>) {
   return messages.filter(message => selected.has(message.id) && hasText(message))
 }
 
-const date = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-})
-export const timestamp = (message: Message) => date.format(new Date(message.createdAt))
-const oneLine = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim()
-export const speaker = (message: Message) => oneLine(message.senderName)
-  + (message.senderType === 'agent' ? ' @' + message.senderId : '')
+export const selectionChanged = '삭제되거나 화면에서 사라진 글이 있습니다. 범위를 다시 선택해 주세요.'
+
+export async function verifiedSelection(checked: Message[],
+  read: (id: string) => Promise<Message>, current: () => boolean) {
+  if (!checked.length || new Set(checked.map(message => message.id)).size !== checked.length) throw Error(selectionChanged)
+  const fresh: Message[] = []
+  for (let start = 0; start < checked.length; start += 6) {
+    if (!current()) return undefined
+    const batch = checked.slice(start, start + 6)
+    const results = await Promise.all(batch.map(message => read(message.id)))
+    if (!current()) return undefined
+    for (const [index, message] of results.entries()) {
+      const original = batch[index]
+      if (!message || message.id !== original.id || message.roomSeq !== original.roomSeq || !hasText(message)) {
+        throw Error(selectionChanged)
+      }
+      fresh.push(message)
+    }
+  }
+  return fresh
+}
 
 export function period(messages: Message[]) {
   if (!messages.length) return ''
@@ -28,11 +43,24 @@ export function period(messages: Message[]) {
   return (first === last ? first : first + ' – ' + last) + ' KST'
 }
 
-export function transcript(title: string, messages: Message[], bodyOnly: boolean) {
+// The sequence interval can contain deleted or file-only posts. Count only
+// selectable text in that interval, never subtract sequence numbers.
+export function reviewRange(title: string, checked: Message[], timeline = checked, rangeSelected = false) {
+  if (!checked.length) return ''
+  const first = checked[0], last = checked.at(-1)!
+  const start = timeline.findIndex(m => m.id === first.id)
+  const end = timeline.findIndex(m => m.id === last.id)
+  const total = timeline.slice(start, end + 1).filter(hasText).length
+  const span = first.id === last.id ? first.roomSeq : first.roomSeq + '~' + last.roomSeq
+  const mode = rangeSelected && checked.length === total ? '구간 선택' : '선택 발췌'
+  return '검토 범위  #' + oneLine(title) + ' ' + span + '번 · ' + mode + ' · 본문 ' + total + '건 중 ' + checked.length + '건'
+}
+
+export function transcript(title: string, messages: Message[], bodyOnly: boolean, scope = reviewRange(title, messages)) {
   if (bodyOnly) return messages.map(message => message.body).join('\n\n')
   const header = oneLine(title) + ' · 대화 ' + messages.length + '건\n' + period(messages)
-  return [header, ...messages.map(message =>
-    '[' + timestamp(message) + '] ' + speaker(message) + '\n' + message.body)].join('\n\n')
+  return [reviewNotice, header + '\n' + scope, ...messages.map(message =>
+    source(message) + '\n' + message.body)].join('\n\n')
 }
 
 export function saveText(title: string, kind: string, first: Message, text: string) {
@@ -47,13 +75,24 @@ export function saveText(title: string, kind: string, first: Message, text: stri
   setTimeout(() => URL.revokeObjectURL(link.href), 30000)
 }
 
-const sections = ['주요 논의', '결정 관련 발언', '후속 작업', '질문과 쟁점'] as const
-type Point = { message: Message; text: string; section: number; words: string[]; index: number; score: number }
-function classify(text: string) {
-  if (/[?？]|미정|미확정|보류|반대|우려|논쟁|불확실|쟁점|위험|어렵|문제점|리스크|아직|않았|못했|\b(risk|unresolved|pending)\b/i.test(text)) return 3
-  if (/결정|확정|채택|합의|최종안|승인했|하기로|정했습니다|\b(decided|agreed|approved|decision)\b/i.test(text)) return 1
-  if (/다음 단계|후속|담당|마감|기한|예정|해야|하겠습니다|할게요|해 주세요|해주세요|부탁|까지.{0,28}(공유|준비|검토|전달)|\b(todo|action item|will|deadline)\b/i.test(text)) return 2
-  return 0
+const sections = ['주요 논의', '제안·잠정 의견', '결정 관련 발언', '정정·철회', '확인 필요', '후속 작업', '질문과 쟁점'] as const
+type Section = typeof sections[number]
+type Point = { message: Message; text: string; section: Section; words: string[]; index: number; score: number }
+function classify(sentence: string): Section {
+  // Quotes and inline examples can describe an instruction without issuing it.
+  // Strip them only while classifying, keeping the original excerpt readable.
+  const text = sentence.replace(/“[^”]*”|‘[^’]*’|"[^"]*"|`[^`]*`/gu, ' ')
+  // Keep qualifiers ahead of decision keywords. Cite the original sentence,
+  // without guessing which other post a correction supersedes.
+  if (/[?？]/.test(text)) return '질문과 쟁점'
+  if (/미검증|미확인|미확정|미승인|검증 전|(?:확인|검증|시험|테스트).{0,12}(?:필요|않았|못했|못한|전입니다)|\bunverified\b/i.test(text)) return '확인 필요'
+  if (/(?:결정|확정|채택|합의|승인).{0,24}(?:아닙|아니|않습|않음|없습|않았|못했)|\bnot (?:yet )?(?:approved|agreed|decided)\b/i.test(text)) return '질문과 쟁점'
+  if (/(?:정정|철회|번복)\s*(?:했|합니다|되었|됐|함|됨|[:：\]]|$)|바로잡습니다|\b(?:correction|retracted)\b/i.test(text)) return '정정·철회'
+  if (/미정|보류|반대|우려|논쟁|불확실|쟁점|위험|어렵|문제점|리스크|아직|않았|못했|\b(risk|unresolved|pending)\b/i.test(text)) return '질문과 쟁점'
+  if (/잠정|가안(?:으로|입니다|\s|$)|초안|검토안|제안(?:합니다|드립니다|하고|해요|입니다|[:：\]])|(?:결정|확정|채택|합의|승인)\s*(?:한다면|되면|됐으면|했으면|할 경우|하는 안|을 제안)|\b(tentative|proposed|suggestion)\b/i.test(text)) return '제안·잠정 의견'
+  if (/(?:결정|확정|채택|합의|승인)\s*(?:했|하였|합니다|한다|되었|됐|함|됨|완료|[:：\].!。]|$)|하기로\s*(?:했|하였|합니다|한다|정했)|정했습니다|\b(decided|agreed|approved)\b|decision:/i.test(text)) return '결정 관련 발언'
+  if (/다음 단계|후속 작업|담당(?:자?\s*[:：]|합니다|할)|마감|기한|예정|해야|하겠습니다|할게요|해 주세요|해주세요|부탁|까지.{0,28}(공유|준비|검토|전달)|\b(todo|action item|will|deadline)\b/i.test(text)) return '후속 작업'
+  return '주요 논의'
 }
 
 // Extract from the selected bodies only. Never import a quoted parent, file
@@ -68,7 +107,10 @@ export function meetingNotes(messages: Message[]) {
     for (const line of message.body.split(/\r?\n/)) {
       if (/^\s*(?:```|~~~)/.test(line)) { inCode = !inCode; continue }
       if (inCode || /^\s*(?:>|#{1,6}\s|https?:\/\/\S+\s*$)/.test(line)) continue
-      const prose = line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, '').replace(/\*\*|__/g, '')
+      let prose = line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, '').replace(/\*\*|__/g, '')
+      if (prose.startsWith('|') && prose.endsWith('|')) {
+        prose = prose.slice(1, -1).split('|').map(cell => cell.trim()).filter(Boolean).join(' · ')
+      }
       for (const sentence of prose.split(/(?<=[.!?。！？])\s+/)) {
         const text = sentence.trim()
         const key = text.toLowerCase().replace(/[\s\p{P}]/gu, '')
@@ -92,15 +134,15 @@ export function meetingNotes(messages: Message[]) {
   }
   if (!candidates.length) {
     for (const message of messages.slice(0, 3)) {
-      candidates.push({ message, text: message.body.trim(), section: 0, words: [], index: candidates.length, score: 0 })
+      candidates.push({ message, text: message.body.trim(), section: '주요 논의', words: [], index: candidates.length, score: 0 })
     }
   }
-  return sections.flatMap((title, section) => {
-    const pool = candidates.filter(point => point.section === section)
+  return sections.flatMap(title => {
+    const pool = candidates.filter(point => point.section === title)
     const chosen: Point[] = []
     const authors = new Set<string>()
     const posts = new Set<string>()
-    const limit = section === 0 ? 5 : 3
+    const limit = title === '주요 논의' ? 5 : 3
     pool.sort((a, b) => b.score - a.score)
     for (const pass of [0, 1, 2]) {
       for (const point of pool) {
@@ -119,8 +161,9 @@ export function meetingNotes(messages: Message[]) {
   })
 }
 
-export function notesText(title: string, messages: Message[], notes: ReturnType<typeof meetingNotes>) {
-  return [oneLine(title) + ' · 회의록 요약 (자동 발췌)\n' + period(messages) + ' · 대화 ' + messages.length + '건',
+export function notesText(title: string, messages: Message[], notes: ReturnType<typeof meetingNotes>, scope = reviewRange(title, messages)) {
+  return [reviewNotice, oneLine(title) + ' · 회의록 요약 (자동 발췌)\n' + period(messages) + ' · 대화 ' + messages.length + '건' +
+    '\n' + scope + '\n결정과 승인 여부는 각 발언의 글 번호(seq)로 원문을 확인하세요.',
     ...notes.map(section => section.title + '\n' + section.items.map(({ message, text }) =>
-      '- ' + text + '  [' + timestamp(message) + ' · ' + speaker(message) + ']').join('\n'))].join('\n\n')
+      '- ' + text + '\n  ' + source(message)).join('\n'))].join('\n\n')
 }

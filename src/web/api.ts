@@ -1,24 +1,44 @@
 import type { Reaction, ReplySource } from '../shared/chat.js'
+import type { Brief, ReviewSource } from '../shared/work.js'
 
 export type User = { id: string; displayName: string }
 export type Project = { id: string; slug: string; name: string; description: string }
 export type Room = { id: string; projectId: string; title: string; kind: string }
 export type Agent = { id: string; name: string; adapter: string; mode: string; verification: string;
-  status: string; enabled: number; scheduleHint: string | null; lastSeenAt: string | null; roomReadAt?: string | null }
+  capabilities?:Brief['requires']
+  executors?: Brief['executor'][]; source?: ReviewSource
+  status: string; enabled: number; canPost?: number; canUpload?: number; scheduleHint: string | null; lastSeenAt: string | null; roomReadAt?: string | null }
 export type FileVersion = { artifactVersionId: string; artifactId: string; name: string; version: number; currentVersion: number;
-  sha256: string; sizeBytes: number; mime: string; previewUrl?: string | null }
+  sha256: string; sizeBytes: number; mime: string; createdAt?: string; previewUrl?: string | null }
 export type Message = { id: string; roomSeq: string; senderType: string; senderName: string; senderId: string;
   verification?: string; body: string; createdAt: string; editedAt: string | null; deletedAt: string | null;
   replyToId: string | null; replyTo: ReplySource | null; attachments: FileVersion[]; reactions: Reaction[] }
 export type Job = { id: string; messageId: string | null; taskId: string | null; agentId: string; agentName: string;
   mode: string; verification: string; status: string; messageRead: number; scheduleHint: string | null;
   expiresAt: string | null; progress: string | null; detail: string | null }
-export type Task = { id: string; title: string; status: string; nextAction: string; assigneeName: string }
-export type Workspace = { cursor: string; projects: Project[]; rooms: Room[]; agents: Agent[] }
-export type Thread = { messages: Message[]; agents: Agent[]; jobs: Job[]; tasks: Task[]; files: FileVersion[]; before: string | null }
+export type Task = { id: string; title: string; status: string; nextAction: string; assigneeName: string
+  reviewCount?:number; reviewTotal?:number
+  peerId?:string; handoffState?:string; parentTaskId?:string
+  runError?: string
+  jobId?: string; jobStatus?: string; externalRunId?: string; sourceMessageId?: string; resultMessageId?: string; permission?: Brief['permission']
+  executor?: Brief['executor']; criteria?: string; decidedAt?: string; progress?: string; runId?: string }
+export type Workspace = { serverVersion?: string; cursor: string; projects: Project[]; rooms: Room[]; agents: Agent[] }
+export type FilePage = { files: FileVersion[]; fileNext?: string | null }
+export type Thread = FilePage & { messages: Message[]; agents: Agent[]; jobs: Job[]; tasks: Task[]; before: string | null }
 export type Auth = { user: User | null; csrf: string }
 
 const labels: Record<string, string> = {
+  delegation_closed: '이미 인계했거나 실행이 종료된 작업입니다.', delegation_scope: '담당자와 다른 동료를 선택하고 원래 작업 범위 안에서 요청하세요.',
+  source_mismatch:'배포 소스가 바뀌었습니다. 현재 연결된 소스를 다시 확인하세요.',
+  desktop_read_only:'PC에서는 검토·답변만 사용할 수 있습니다.',
+  file_scope_conflict:'결과 파일을 제출하려면 파일 제작을 선택하세요.', executor_unavailable:'실행기 연결을 확인하고 카드를 다시 열어 주세요.',
+  review_scope:'Windows 리뷰는 배포 소스만 사용합니다. 파일 제작을 선택하고 입력 첨부를 해제하세요.',
+  invalid_assignee: '이 작업을 수행할 수 있는 담당자를 선택하세요.', review_closed: '이미 검토가 끝났거나 아직 결과가 없습니다.',
+  design_too_large: '동료의 Markdown 설계안은 모두 합쳐 64 KiB, 19개까지 전달할 수 있습니다.',
+  brief_changed:'다른 화면에서 내용을 변경했습니다. 카드를 다시 열어 확인하세요.',
+  invalid_panel:'중복되지 않는 검토자와 필요한 응답 수를 확인해 주세요.',
+  brief_closed:'이미 접수되었거나 종료된 작업입니다. 변경 사항을 저장하지 않았습니다.',
+  result_changed: '결과가 바뀌었습니다. 카드를 다시 열어 확인하세요.', managed_task: '실행 작업은 결과 검토 후 완료할 수 있습니다.',
   login_required: '다시 로그인해 주세요.', invalid_login: '계정, 비밀번호, 인증 코드를 확인해 주세요.',
   rate_limited: '요청이 많습니다. 잠시 후 다시 시도해 주세요.',
   empty_message: '메시지나 파일을 추가해 주세요.', unsupported_file_type: '지원하는 파일 형식인지 확인해 주세요.',

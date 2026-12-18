@@ -3,6 +3,24 @@ import type { Job, Message, Thread } from './api.js'
 export type HistoryPage = Pick<Thread, 'messages' | 'before'>
 export type RoomPages = { thread?: Thread; earlier?: HistoryPage }
 
+export function resetPages(): RoomPages {
+  return {}
+}
+
+export function requestFence() {
+  let generation = 0
+  const requests = new Map<string, number>()
+  return {
+    reset() { generation++; requests.clear() },
+    begin(key: string) {
+      const epoch = generation
+      const order = (requests.get(key) ?? 0) + 1
+      requests.set(key, order)
+      return () => epoch === generation && requests.get(key) === order
+    },
+  }
+}
+
 // The first page slides forward on each new message. Retain the displaced rows
 // only while viewing history, including when refresh raced the first history request.
 export function withLatest(older: HistoryPage | undefined, previous: Thread | undefined, thread: Thread): RoomPages {

@@ -9,6 +9,7 @@ import { env } from './config.js'
 import { direct, first, id, pool, transaction, write } from './db.js'
 import type { Db } from './db.js'
 import { agentId, parse, strict, text } from './problem.js'
+import { memoryAgents, memoryScope, adminScope } from './memory-policy.js'
 
 const seedInput = strict({
   agents: z.array(strict({ id: agentId, name: text(100), adapter: z.enum(['openclaw', 'http_bridge', 'manual', 'mock']),
@@ -123,23 +124,31 @@ async function seed(filename: string) {
   })
   console.log('Seed loaded')
 }
-async function tokenCreate(agent: string, codeFile: string, target: string, lifetime: string, relay = false) {
+async function tokenCreate(agent: string, codeFile: string, target: string, lifetime: string, purpose: 'chat' | 'relay' | 'memory' | 'admin' = 'chat') {
   const grant = parse(agentId, agent)
+  const relay = purpose === 'relay'
+  const memory = purpose === 'memory' || purpose === 'admin'
+  if (purpose === 'memory' && !memoryAgents.includes(grant)) throw Error('Not a memory target')
+  if (purpose === 'admin' && grant !== 'memory-admin') throw Error('Not the memory administrator')
   if (relay && grant !== env.AW_OWNER_NOTIFY_AGENT_ID) throw Error('Agent is not configured as the owner notification relay')
-  const days = parse(z.coerce.number().int().min(1).max(365), lifetime ?? '90')
+  const days = parse(z.coerce.number().int().min(1).max(memory ? 180 : 365), lifetime ?? (memory ? '180' : '90'))
   await outputFile(target, async handle => {
     await transaction(async db => {
       const ownerId = await verifyOwner(db, codeFile)
-      if (!(await first(db, "SELECT id FROM agents WHERE id=? AND owner_user_id=? AND enabled=1 AND delivery_mode<>'manual'", [grant, ownerId]))) {
+      if (!(await first(db, "SELECT id FROM agents WHERE id=? AND owner_user_id=? AND enabled=1 AND delivery_mode<>'manual' FOR UPDATE", [grant, ownerId]))) {
         throw Error('Agent is unavailable')
       }
       const token = 'aw_' + grant + '_' + issue()
       const credentialId = id()
-      const scopes = relay ? ['agent:owner-notify'] : ['agent:inbox', 'agent:run']
+      const scopes = memory ? [purpose === 'admin' ? adminScope : memoryScope] : relay ? ['agent:owner-notify'] : ['agent:inbox', 'agent:run']
+      if (memory && await first(db, `SELECT id FROM agent_credentials WHERE agent_id=? AND revoked_at IS NULL
+        AND expires_at>UTC_TIMESTAMP(6) AND JSON_CONTAINS(scopes,?) LIMIT 1 OFFSET 1`, [grant, JSON.stringify(scopes[0])])) {
+        throw Error('Two active memory credentials already exist')
+      }
       await write(db, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
         VALUES (?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL ? DAY)`,
       [credentialId, grant, ('aw_' + grant).slice(0, 23) + '_' + sha(token).slice(0, 8), sha(token), JSON.stringify(scopes), days])
-      await audit(db, 'user', ownerId, 'agent.token_issue', 'allowed', credentialId)
+      await audit(db, 'user', ownerId, memory ? 'memory.token_issue' : 'agent.token_issue', 'allowed', credentialId, memory ? { grant, days, scopes } : undefined)
       await handle.writeFile(token + '\n')
       await handle.sync()
       console.log('Credential ID ' + credentialId)
@@ -166,7 +175,12 @@ async function enablePost(list: string, codeFile: string) {
       if (!(await first(db, "SELECT id FROM agents WHERE id=? AND owner_user_id=? AND enabled=1 AND delivery_mode<>'manual' FOR UPDATE", [grant, ownerId]))) throw Error('Agent unavailable')
       const credentials = await db.query<{ id: string; scopes: string[] }[]>(`SELECT id,scopes FROM agent_credentials
         WHERE agent_id=? AND revoked_at IS NULL AND expires_at>UTC_TIMESTAMP(6)
-        AND NOT JSON_CONTAINS(scopes,'"agent:owner-notify"') FOR UPDATE`, [grant])
+        AND JSON_CONTAINS(scopes,'"agent:inbox"')
+        AND JSON_CONTAINS(scopes,'"agent:run"')
+        AND NOT JSON_CONTAINS(scopes,'"agent:review"')
+        AND NOT JSON_CONTAINS(scopes,'"agent:owner-notify"')
+        AND NOT JSON_CONTAINS(scopes,'"agent:memory"')
+        AND NOT JSON_CONTAINS(scopes,'"agent:memory-admin"') FOR UPDATE`, [grant])
       if (!credentials.length) throw Error('No active credential')
       for (const credential of credentials) {
         const previousScopes = [...credential.scopes]
@@ -187,13 +201,15 @@ try {
     case 'bootstrap': await bootstrap(a, b, c, d); break
     case 'seed': await seed(a); break
     case 'token-issue': await tokenCreate(a, b, c, d); break
-    case 'notify-token-issue': await tokenCreate(a, b, c, d, true); break
+    case 'notify-token-issue': await tokenCreate(a, b, c, d, 'relay'); break
+    case 'memory-token-issue': await tokenCreate(a, b, c, d, 'memory'); break
+    case 'memory-admin-issue': await tokenCreate(a, b, c, d, 'admin'); break
     case 'token-revoke': await tokenRevoke(a, b); break
     case 'post-enable': await enablePost(a, b); break
     case 'vapid':
       await outputFile(a, async handle => { await handle.writeFile(JSON.stringify(generateVAPIDKeys(), null, 2)) })
       break
-    default: throw Error('Commands: migrate, bootstrap, seed, token-issue, notify-token-issue, token-revoke, post-enable, vapid')
+    default: throw Error('Commands: migrate, bootstrap, seed, token-issue, notify-token-issue, memory-token-issue, memory-admin-issue, token-revoke, post-enable, vapid')
   }
 } catch (error) {
   const err = error as Error & { code?: string }
