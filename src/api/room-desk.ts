@@ -40,7 +40,7 @@ export function roomDesk(app:FastifyInstance){
         [room.id,...(state?[state]:[]),...(before?[before]:[])])
       const page=list.slice(0,20)
       const history=page.length?await rows<{questionId:string;revision:number}>(pool,`SELECT h.question_id questionId,h.state,
-        h.answer,h.reason,h.revision,h.decided_at decidedAt,u.display_name ownerName FROM room_answers h
+        h.answer,h.reason,h.revisit_condition revisitCondition,h.revision,h.decided_at decidedAt,u.display_name ownerName FROM room_answers h
         JOIN users u ON u.id=h.owner_id JOIN room_questions q ON q.id=h.question_id
         WHERE q.room_id=? AND h.question_id IN (?) AND h.revision>q.revision-10 ORDER BY h.revision DESC`,[room.id,page.map(x=>x.id)]):[]
       return {items:page.map(x=>({...x,untrusted:true,history:history.filter(h=>h.questionId===x.id&&h.revision<=x.revision)})),
@@ -59,13 +59,14 @@ export function roomDesk(app:FastifyInstance){
         let questionId:string
         if(update){
           questionId=param(req,'id')
-          const input=parse(strict({revision:z.number().int().nonnegative(),state:resolved,answer:text(600),reason:z.string().trim().max(1000).default('')}),req.body)
+          const input=parse(strict({revision:z.number().int().nonnegative(),state:resolved,answer:text(600),reason:z.string().trim().max(1000).default(''),revisitCondition:text(500).optional()}),req.body)
+          if(input.revisitCondition&&input.state!=='deferred')throw new Problem(400,'invalid_request')
           const current=await first<{revision:number}>(db,`SELECT q.revision FROM room_questions q JOIN messages m ON m.id=q.source_id
             AND m.room_id=q.room_id AND m.deleted_at IS NULL WHERE q.room_id=? AND q.id=? FOR UPDATE`,[roomId,questionId])
           if(!current)throw missing()
           if(current.revision!==input.revision)throw new Problem(409,'decision_changed')
-          await write(db,'INSERT INTO room_answers(question_id,revision,state,answer,reason,owner_id) VALUES(?,?,?,?,?,?)',
-            [questionId,input.revision+1,input.state,input.answer,input.reason,owner.id])
+          await write(db,'INSERT INTO room_answers(question_id,revision,state,answer,reason,owner_id,revisit_condition) VALUES(?,?,?,?,?,?,?)',
+            [questionId,input.revision+1,input.state,input.answer,input.reason,owner.id,input.revisitCondition??null])
           await write(db,'UPDATE room_questions SET state=?,revision=revision+1,updated_at=UTC_TIMESTAMP(6) WHERE id=?',[input.state,questionId])
         }else{
           const input=parse(questionInput.extend({sourceId:uuid}),req.body)

@@ -1,6 +1,6 @@
 {
   "name": "agent-workspace",
-  "version": "0.3.38",
+  "version": "0.3.39",
   "description": "Self-hosted chat and file workspace for people and AI agents",
   "license": "MIT",
   "scripts": {

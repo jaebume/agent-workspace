@@ -374,6 +374,43 @@ export function agentRoutes(app: FastifyInstance) {
     })
     return reply.code(result.status).send(result.body)
   })
+  // A wake-up can outlive its inbox entry. A missing row never implies completion.
+  app.get(prefix+'/job-status',async(req,reply)=>{
+    const principal=await agent(req,reply,'agent:inbox')
+    const query=parse(strict({ids:text(1850)}),req.query)
+    const requested=unique(parse(z.array(uuid).min(1).max(50),query.ids.split(',')))
+    const items=await rows(pool,`SELECT j.id jobId,j.kind,j.status,j.updated_at updatedAt,
+      CAST(src.room_seq AS CHAR) sourceSeq,j.room_id roomId,
+      COALESCE(JSON_VALUE(j.constraints_json,'$.work.executor'),'agent') executor,
+      ans.id answerId
+      FROM jobs j JOIN rooms rm ON rm.id=j.room_id AND rm.archived_at IS NULL
+      JOIN projects p ON p.id=rm.project_id AND p.archived_at IS NULL
+      JOIN room_members b ON b.room_id=rm.id AND b.principal_type='agent' AND b.principal_id=j.assignee_agent_id
+      LEFT JOIN messages src ON src.room_id=j.room_id AND src.id=j.source_message_id AND src.deleted_at IS NULL
+      LEFT JOIN job_runs r ON r.id=(SELECT id FROM job_runs WHERE job_id=j.id ORDER BY attempt DESC LIMIT 1)
+      LEFT JOIN messages ans ON ans.id=JSON_VALUE(r.completion_body,'$.messageId') AND ans.job_run_id=r.id
+        AND ans.room_id=j.room_id AND ans.sender_type='agent' AND ans.sender_id=j.assignee_agent_id
+        AND ans.deleted_at IS NULL AND r.status='succeeded' AND j.status IN ('succeeded','awaiting_approval')
+      WHERE j.assignee_agent_id=? AND j.id IN (?)`,[principal.id,requested])
+    return {items}
+  })
+  app.get(prefix+'/rooms/:roomId/daily-posts',async(req,reply)=>{
+    const principal=await agent(req,reply,'agent:post')
+    const room=await roomFor(pool,principal,param(req,'roomId'))
+    const {date}=parse(strict({date:z.iso.date()}),req.query)
+    const start=new Date(date+'T00:00:00+09:00')
+    const items=await rows(pool,`SELECT m.id,CAST(m.room_seq AS CHAR) roomSeq,m.created_at createdAt,
+      LEFT(SUBSTRING_INDEX(m.body,CHAR(10),1),150) title FROM messages m
+      WHERE m.room_id=? AND m.sender_type='agent' AND m.sender_id=? AND m.job_run_id IS NULL
+      AND m.reply_to_id IS NULL AND m.deleted_at IS NULL AND m.created_at>=? AND m.created_at<?
+      ORDER BY m.room_seq DESC LIMIT 301`,[room.id,principal.id,start,new Date(+start+86400000)])
+    const slots=['briefing','review'].map(kind=>postClientId(principal.id,['d1',principal.id,room.id,kind,date].join(':')))
+    const matches=await rows<{clientId:string}>(pool,`SELECT client_msg_id clientId FROM messages
+      WHERE room_id=? AND sender_type='agent' AND sender_id=? AND client_msg_id IN (?) AND deleted_at IS NULL
+        AND job_run_id IS NULL AND reply_to_id IS NULL`,[room.id,principal.id,slots])
+    const confirmed=['briefing','review'].filter((_,i)=>matches.some(m=>m.clientId===slots[i]))
+    return {date,confirmed,items:items.slice(0,300),hasMore:items.length>300}
+  })
   app.get(prefix + '/inbox', async (req, reply) => {
     const principal = await agent(req, reply, ['agent:inbox','agent:review'])
     const { wait, limit, reviewSha, executors, capability } = parse(strict({

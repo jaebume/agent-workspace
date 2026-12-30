@@ -8,7 +8,7 @@ const labels:Record<string,string> = {queued:'미접수',running:'실행 중',su
   awaiting_approval:'승인 대기',expired:'만료',cancelled:'취소됨',failed:'실패',unknown:'결과 미확인'}
 type Item = { id:string; taskId?:string; title?:string; agentName:string; agentId:string; status:string; messageId?:string; roomSeq?:string
   answerId?:string; answer?:string; answerHash?:string; checkState?:string; needs:number; soon:number; excerpt?:string
-  runId?:string;heartbeatAt?:string;endedAt?:string;detail?:string;messageRead:number
+  positionCode?:string; originals?:string[]; sourceHash?:string; comparisonRevision?:number; runId?:string;heartbeatAt?:string;endedAt?:string;detail?:string;messageRead:number
   scheduleHint?:string; createdAt:string; startedAt?:string; expiresAt?:string; mode:string; progress?:string }
 type Page = { items:Item[]; before:string|null }
 type Props = {roomId:string; thread:Thread; source?:string; compare:(id:string)=>void; jump:(id:string)=>void; card:(task:Task)=>void
@@ -60,6 +60,19 @@ export function RoomProgress({roomId,thread,source,compare,jump,card,retry,assig
   }
   const items=page?.items??[]
   const answers=items.filter(i=>i.answerId)
+  const agreeing=new Set(answers.filter(i=>i.positionCode==='agree').map(i=>i.agentId))
+  const originals=new Set(answers.flatMap(i=>i.originals??[]))
+  function record(i:Item,form:FormData){
+    const list=String(form.get('originals')??'').split('\n').map(s=>s.trim()).filter(Boolean)
+    if(list.length>12||list.some(x=>x.length>300)){fail('출처는 최대 12개, 한 줄당 300자까지 입력하세요.');return}
+    void action(async()=>{
+      await api(base+'/progress/'+i.id+'/comparison',{method:'PUT',data:{
+        answerId:i.answerId,answerHash:i.answerHash,sourceHash:i.sourceHash,revision:i.comparisonRevision??0,
+        positionCode:form.get('position'),originals:list
+      }})
+      reload(v=>v+1)
+    })
+  }
   function check(item:Item,state:string) {
     void action(async()=>{
       await api(base+'/progress/'+item.id+'/check',{method:'PUT',data:{answerId:item.answerId,answerHash:item.answerHash,state}})
@@ -69,6 +82,13 @@ export function RoomProgress({roomId,thread,source,compare,jump,card,retry,assig
   return <section className="room-progress">
     {source ? <div className="compare-head">
       <strong>답변 {answers.length} / {items.length}명</strong>
+      <div className="progress-answer">
+        <b>동의 {agreeing.size}명 · 독립 근거 {originals.size}건</b>
+        <p>이 페이지에서 소유자가 분류한 답변 {answers.filter(i=>i.positionCode).length}건 기준입니다. 찬반 전체의 최초 출처를 같은 표기당 한 번씩 셉니다.</p>
+        {!!originals.size&&<details><summary>최초 출처별 답변</summary>{[...originals].map(o=><div key={o}>{o}
+          <footer>{answers.filter(a=>a.originals?.includes(o)).map(a=><button key={a.id} onClick={()=>jump(a.answerId!)}>{a.agentName} ↗</button>)}</footer>
+        </div>)}</details>}
+      </div>
       <button className="primary" disabled={busy||!answers.length} onClick={()=>void action(async()=>{
         const refs=await Promise.all([source,...answers.map(i=>i.answerId!)].map(fetchMessage))
         if(refs.some(m=>m.deletedAt)) throw Error('삭제된 글이 있습니다. 다시 확인하세요.')
@@ -113,6 +133,17 @@ export function RoomProgress({roomId,thread,source,compare,jump,card,retry,assig
         {i.answer&&<div className="progress-answer">
           {source?<Answer text={i.answer} lens={lens}/>:i.answer+(i.answer.length>=240?'…':'')}
         </div>}
+        {source&&i.answerId&&<details className="desk-edit" key={[i.answerHash,i.sourceHash,i.comparisonRevision].join(':')}>
+          <summary>{i.positionCode?({agree:'동의',disagree:'이견',unclear:'판단 보류'}[i.positionCode]):'입장과 최초 출처 기록'} · 출처 {i.originals?.length??0}건</summary>
+          <form onSubmit={e=>{e.preventDefault();record(i,new FormData(e.currentTarget))}}>
+            <label className="field">원글 제안에 대한 입장<select name="position" defaultValue={i.positionCode??'unclear'}>
+              <option value="unclear">판단 보류</option><option value="agree">동의</option><option value="disagree">이견</option>
+            </select></label>
+            <label className="field">독립성을 확인한 최초 출처<textarea name="originals" rows={3} defaultValue={i.originals?.join('\n')} placeholder="같은 원자료는 동일한 이름 또는 URL로 한 줄씩"/></label>
+            <small>확인 전에는 비워 두세요. 원글이나 답변이 수정되면 집계에서 제외됩니다.</small>
+            <button className="primary" disabled={busy}>비교 기록 저장</button>
+          </form>
+        </details>}
         <footer>
           {i.messageId&&<button onClick={()=>jump(i.messageId!)}>원글</button>}
           {!source&&i.messageId&&!i.taskId&&<button onClick={()=>compare(i.messageId!)}>답변 모아보기</button>}

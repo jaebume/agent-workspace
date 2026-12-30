@@ -6,7 +6,7 @@ const states={pending:'대기',accepted:'채택',deferred:'보류',rejected:'폐
 const types={briefing:'브리핑',release:'배포 공지',review:'회고',correction:'정정',chat:'일반'}
 const date=(v?:string|number)=>v?new Date(v).toLocaleString('ko-KR'):'기록 없음'
 type Decision={id:string;sourceId:string;roomSeq:string;question:string;choices:string[];dueAt?:string;revision:number
-  authorName:string;state:keyof typeof states;excerpt:string;history:{state:keyof typeof states;revision:number;ownerName:string;decidedAt:string;answer:string;reason:string}[]}
+  authorName:string;state:keyof typeof states;excerpt:string;history:{state:keyof typeof states;revision:number;ownerName:string;decidedAt:string;answer:string;reason:string;revisitCondition?:string}[]}
 type Activity={id:string;name:string;readSeq:string;readAt:string;startedAt:string;answeredAt:string;version:string;reportedAt:string;features:string[];scheduleHint:string}
 type Hit={id:string;roomSeq:string;author:string;excerpt:string;createdAt:string;category:keyof typeof types}
 type Page<T>={items:T[];before?:string;latestRoomSeq?:string;canDecide?:boolean}
@@ -14,16 +14,18 @@ type Props={roomId:string;source?:Message;posts:PendingPost[];jump:(id:string)=>
 
 function Resolve({item,busy,save}:{item:Decision;busy:boolean;save:(id:string,data:object)=>void}){
   const [answer,set]=useState('')
+  const [state,choose]=useState(item.state==='pending'?'accepted':item.state)
   return <details className="desk-edit"><summary>{item.revision?'결정 변경':'답변하기'}</summary>
     <form onSubmit={e=>{
       e.preventDefault()
       const form=new FormData(e.currentTarget)
-      save('/'+item.id,{revision:item.revision,state:form.get('state'),answer,reason:form.get('reason')})
+      save('/'+item.id,{revision:item.revision,state,answer,reason:form.get('reason'),revisitCondition:String(form.get('revisit')??'').trim()||undefined})
     }}>
       <div className="progress-filters">{item.choices.map(c=><button key={c} type="button" onClick={()=>set(c)}>{c}</button>)}</div>
-      <label className="field">결정<select name="state"><option value="accepted">채택</option><option value="deferred">보류</option><option value="rejected">폐기</option></select></label>
+      <label className="field">결정<select name="state" value={state} onChange={e=>choose(e.target.value as typeof state)}><option value="accepted">채택</option><option value="deferred">보류</option><option value="rejected">폐기</option></select></label>
       <label className="field">답변<textarea required maxLength={600} value={answer} onChange={e=>set(e.target.value)} placeholder="선택지를 누르거나 직접 입력"/></label>
-      <label className="field">이유 (선택)<input name="reason" maxLength={1000}/></label>
+      <label className="field">{state==='deferred'?'보류 사유':'이유'} (선택)<input name="reason" maxLength={1000}/></label>
+      {state==='deferred'&&<label className="field">재검토 조건 (선택)<textarea name="revisit" maxLength={500} placeholder="예) 새 공고가 게시되면 자격 요건 다시 확인"/></label>}
       <button className="primary" disabled={busy||!answer.trim()}>결정 저장</button>
     </form></details>
 }
@@ -97,7 +99,7 @@ export function RoomDesk({roomId,source,posts,jump,recover}:Props){
         <strong>{d.question}</strong><p>{d.excerpt}</p>
         <footer><button onClick={()=>jump(d.sourceId)}>원글 {d.roomSeq}번 ↗</button></footer>
         {!!d.revision&&<small>최근 변경 {d.history.length} / {d.revision}건</small>}
-        {d.history.map(h=><div key={h.revision} className="progress-answer">{states[h.state]} · {h.answer}{h.reason&&<p>이유 · {h.reason}</p>}<small>{h.ownerName} · {date(h.decidedAt)}</small></div>)}
+        {d.history.map(h=><div key={h.revision} className="progress-answer">{states[h.state]} · {h.answer}{h.reason&&<p>{h.state==='deferred'?'보류 사유':'이유'} · {h.reason}</p>}{h.revisitCondition&&<p>재검토 조건 · {h.revisitCondition}</p>}<small>{h.ownerName} · {date(h.decidedAt)}</small></div>)}
         {page?.canDecide&&<Resolve item={d} busy={busy} save={save}/>}
       </article>)}</>}
     {tab==='비서 상태'&&<>

@@ -26,7 +26,7 @@
 @media(max-width:365px){nav.tabs button:not(.export-toggle)>svg{display:none}nav.tabs button{font-size:12px}}
 .desk form,.desk article,.desk-edit[open] form{display:grid;gap:10px;min-width:0;grid-template-columns:minmax(0,1fr)}
 .desk :is(input,select,textarea){min-width:0;width:100%;max-width:100%;box-sizing:border-box}
-.desk summary{color:var(--accent);cursor:pointer;padding-block:8px}
+.desk summary,.desk-edit summary{color:var(--accent);cursor:pointer;padding-block:8px}
 .desk small{display:block}
 .desk .progress-filters button{min-height:40px}
 @media(max-width:430px){nav.tabs{gap:5px;padding-inline:7px}nav.tabs button{padding-inline:2px}}
