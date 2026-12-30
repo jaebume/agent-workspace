@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseEnv, promisify } from 'node:util'
 import { saveBridgeState } from '../collaboration.js'
+import { checkStartupProfile } from './profile-startup.js'
 
 const home = '/var/lib/workspace-bridge'
 const agentId = process.env.AW_EXPECTED_AGENT_ID
@@ -73,9 +74,9 @@ async function prepareConfig(mode: 'api-key' | 'codex-oauth', selectedModel: str
   else if (JSON.stringify(current) !== JSON.stringify(updated)) await saveBridgeState(config, updated)
 }
 
-async function hasOAuthProfile() {
+async function hasOAuthProfile(timeout = 90_000) {
   const { stdout } = await cli(executable, ['models', 'auth', 'list', '--agent', identity, '--provider', 'openai', '--json'],
-    { timeout: 90000, signal: stop.signal })
+    { timeout, signal: stop.signal })
   const result = JSON.parse(stdout) as { agentId: string; agentDir: string; authStatePath: string;
     profiles: { id: string; type: string; provider: string }[] }
   const expandHome = (path: string) => resolve(path.replace(/^\$OPENCLAW_HOME(?=\/)|^~(?=\/)/, home))
@@ -141,7 +142,9 @@ async function launch() {
       throw Error('Unexpected workspace credential identity')
     }
     const phase = !token ? 'awaiting_workspace_token' : oauth
-      ? (await hasOAuthProfile() ? 'oauth_saved' : 'awaiting_oauth_login')
+      ? (await checkStartupProfile(hasOAuthProfile, stop.signal, details =>
+        console.warn(JSON.stringify({ event: 'profile_check_failed', service: identity, ...details })))
+        ? 'oauth_saved' : 'awaiting_oauth_login')
       : !apiModel || !apiKeys.length ? 'awaiting_provider' : 'ready'
     if (phase !== previous) console.log(JSON.stringify({ event: phase, service: identity }))
     previous = phase
@@ -160,6 +163,7 @@ async function launch() {
 }
 
 void launch().catch(() => {
+  if (stop.signal.aborted) return
   console.error(JSON.stringify({ event: 'bridge_boot_failed', service: identity }))
   process.exitCode = 1
 })

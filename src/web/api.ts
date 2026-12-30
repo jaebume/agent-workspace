@@ -10,13 +10,14 @@ export type Agent = { id: string; name: string; adapter: string; mode: string; v
   status: string; enabled: number; canPost?: number; canUpload?: number; scheduleHint: string | null; lastSeenAt: string | null; roomReadAt?: string | null }
 export type FileVersion = { artifactVersionId: string; artifactId: string; name: string; version: number; currentVersion: number;
   sha256: string; sizeBytes: number; mime: string; createdAt?: string; previewUrl?: string | null }
-export type Message = { id: string; roomSeq: string; senderType: string; senderName: string; senderId: string;
+export type Message = { correctionId?:string;category?:string; id: string; roomSeq: string; senderType: string; senderName: string; senderId: string;
   verification?: string; body: string; createdAt: string; editedAt: string | null; deletedAt: string | null;
   replyToId: string | null; replyTo: ReplySource | null; attachments: FileVersion[]; reactions: Reaction[] }
 export type Job = { id: string; messageId: string | null; taskId: string | null; agentId: string; agentName: string;
   mode: string; verification: string; status: string; messageRead: number; scheduleHint: string | null;
   expiresAt: string | null; progress: string | null; detail: string | null }
 export type Task = { id: string; title: string; status: string; nextAction: string; assigneeName: string
+  assigneeId?:string; localStatus?: string
   reviewCount?:number; reviewTotal?:number
   peerId?:string; handoffState?:string; parentTaskId?:string
   runError?: string
@@ -24,10 +25,16 @@ export type Task = { id: string; title: string; status: string; nextAction: stri
   executor?: Brief['executor']; criteria?: string; decidedAt?: string; progress?: string; runId?: string }
 export type Workspace = { serverVersion?: string; cursor: string; projects: Project[]; rooms: Room[]; agents: Agent[] }
 export type FilePage = { files: FileVersion[]; fileNext?: string | null }
-export type Thread = FilePage & { messages: Message[]; agents: Agent[]; jobs: Job[]; tasks: Task[]; before: string | null }
+export type Thread = FilePage & { pendingCount?:number; messages: Message[]; agents: Agent[]; jobs: Job[]; tasks: Task[]; before: string | null }
 export type Auth = { user: User | null; csrf: string }
 
 const labels: Record<string, string> = {
+  client_id_collision:'이미 다른 내용으로 전송된 글입니다. 원문을 확인하세요.',
+  open_work_exists:'같은 요청의 작업 카드가 열려 있습니다. 기존 카드에서 진행 상황을 확인하세요.',
+  reference_changed:'참고 글이 삭제되었거나 다른 방의 글입니다. 다시 선택해 주세요.',
+  local_busy: '진행 중인 로컬 점검이 끝나면 다시 시도해 주세요.',
+  link_changed: '폴더 연결이 바뀌었습니다. 현재 연결을 확인해 주세요.',
+  device_offline: '연결된 PC에서 로컬 실행기를 시작해 주세요.',
   delegation_closed: '이미 인계했거나 실행이 종료된 작업입니다.', delegation_scope: '담당자와 다른 동료를 선택하고 원래 작업 범위 안에서 요청하세요.',
   source_mismatch:'배포 소스가 바뀌었습니다. 현재 연결된 소스를 다시 확인하세요.',
   desktop_read_only:'PC에서는 검토·답변만 사용할 수 있습니다.',

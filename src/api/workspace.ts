@@ -1,6 +1,8 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import manifest from '../../package.json' with {type:'json'}
+import { roomDesk } from './room-desk.js'
+import { roomProgress } from './room-progress.js'
 import { user, sha, audit } from './auth.js'
 import { panelEvidence, retryReviewer } from './panel.js'
 import { workInput } from './work.js'
@@ -40,7 +42,7 @@ const taskColumns = `t.id,t.title,t.status,t.assignee_id assigneeId,j.id jobId,j
   JSON_LENGTH(j.constraints_json,'$.work.panel.reviewers') reviewTotal,
   JSON_VALUE(j.constraints_json,'$.handoff.agentId') peerId,
   t.parent_task_id parentTaskId,
-  JSON_VALUE(j.constraints_json,'$.work.sourceMessageId') sourceMessageId,
+  lc.state localStatus,COALESCE(lc.source_message_id,JSON_VALUE(j.constraints_json,'$.work.sourceMessageId')) sourceMessageId,
   JSON_VALUE(j.constraints_json,'$.work.permission') permission,
   JSON_VALUE(j.constraints_json,'$.work.executor') executor,
   JSON_VALUE(j.constraints_json,'$.externalRunId') externalRunId,
@@ -93,6 +95,8 @@ async function workDetail(db: Db | typeof pool, roomId: string, taskId: string) 
 }
 
 export function workspaceRoutes(app: FastifyInstance) {
+  roomProgress(app)
+  roomDesk(app)
   app.get(base + '/workspace', async (req, reply) => {
     const principal = await user(req, reply)
     const cursor = (await first<{ last_seq: bigint }>(pool, 'SELECT last_seq FROM stream_counter WHERE id=1'))!.last_seq.toString()
@@ -156,11 +160,11 @@ export function workspaceRoutes(app: FastifyInstance) {
   })
   app.get(base + '/rooms/:roomId/messages', async (req, reply) => {
     const principal = await user(req, reply)
-    const room = await roomFor(pool, principal, param(req, 'roomId'))
     const { before, view, files: fileMode } = parse(strict({
       files: z.literal('recent').optional(),
       before: z.string().regex(/^\d{1,19}$/).optional(), view: z.literal('history').optional(),
     }), req.query)
+    const room = await roomFor(pool, principal, param(req, 'roomId'),false,!view)
     if (view && !before) throw new Problem(400, 'invalid_request', 'before')
     const messages = await rows<ChatMessage>(pool, `
       SELECT ${messageColumns} FROM messages m ${messageJoins}
@@ -192,6 +196,7 @@ export function workspaceRoutes(app: FastifyInstance) {
         LEFT JOIN agent_room_cursors c ON c.room_id=m.room_id AND c.agent_id=a.id
         WHERE m.room_id=? ORDER BY m.joined_at`, [room.id]),
       rows(pool, `SELECT ${taskColumns} FROM tasks t LEFT JOIN agents a ON t.assignee_type='agent' AND a.id=t.assignee_id
+        LEFT JOIN room_local_checks lc ON lc.task_id=t.id
         LEFT JOIN users u ON t.assignee_type='user' AND u.id=t.assignee_id
         LEFT JOIN jobs j ON j.task_id=t.id AND j.room_id=t.room_id AND JSON_VALUE(j.constraints_json,'$.work.permission') IS NOT NULL
         LEFT JOIN job_runs r ON r.id=(SELECT last_run.id FROM job_runs last_run WHERE last_run.job_id=j.id ORDER BY attempt DESC LIMIT 1)
@@ -199,7 +204,18 @@ export function workspaceRoutes(app: FastifyInstance) {
       fileMode ? filePage(room.id) : listFiles(room.id).then(files => ({files})),
     ])
     for (const entry of agents as {id:string}[]) Object.assign(entry,available(room,entry))
-    return { messages: visible, before: nextBefore, agents, jobs, tasks, ...files }
+    return { pendingCount:Number(room.pendingCount??0), messages: visible, before: nextBefore, agents, jobs, tasks, ...files }
+  })
+  app.get(base + '/rooms/:roomId/sent/:clientId', async (req, reply) => {
+    const principal=await user(req,reply)
+    const room=await roomFor(pool,principal,param(req,'roomId'))
+    const clientId=parse(uuid,param(req,'clientId'))
+    reply.header('Cache-Control','no-store')
+    const result=await first(pool,`SELECT id, CAST(room_seq AS CHAR) roomSeq, deleted_at IS NOT NULL deleted
+      FROM messages WHERE room_id=? AND sender_type='user' AND sender_id=? AND client_msg_id=?`,
+      [room.id,principal.id,clientId])
+    if(!result) throw missing()
+    return result
   })
   app.post(base + '/rooms/:roomId/messages', async (req, reply) => {
     const principal = await user(req, reply)
@@ -209,16 +225,18 @@ export function workspaceRoutes(app: FastifyInstance) {
     const result = await transaction(async db => {
       const room = await roomFor(db, principal, roomId, true)
       if (!room.can_post) throw new Problem(403, 'post_forbidden')
-      const previous = await first<{ id: string; room_id: string; room_seq: bigint }>(db, `SELECT id,room_id,room_seq FROM messages
+      const requestHash = sha(JSON.stringify(input))
+      const previous = await first<{ id: string; room_id: string; room_seq: bigint; client_request_hash: string|null }>(db, `SELECT id,room_id,room_seq,client_request_hash FROM messages
         WHERE sender_type='user' AND sender_id=? AND client_msg_id=?`, [principal.id, input.clientMsgId])
       if (previous) {
-        if (previous.room_id !== room.id) throw new Problem(409, 'client_id_collision')
+        if (previous.room_id !== room.id || (previous.client_request_hash && previous.client_request_hash !== requestHash)) throw new Problem(409, 'client_id_collision')
         return { status: 200, body: { id: previous.id, roomSeq: previous.room_seq.toString() } }
       }
       const authors = input.replyToId ? await replyAuthors(db, room.id, input.replyToId) : undefined
       await attachable(db, room.id, input.attachments)
       const message = await appendMessage(db, { roomId, sender: principal, body: input.body, files: input.attachments,
         replyTo: input.replyToId, clientId: input.clientMsgId })
+      await write(db, 'UPDATE messages SET client_request_hash=? WHERE id=?', [requestHash,message.id])
       const changed = [{ type: 'message.created', id: message.id }]
       const targets = await Promise.all(unique(input.mentionAgentIds).map(target => permittedAgent(db, roomId, target)))
       // Extra mentions supplement the directly addressed agent once per message.
@@ -240,7 +258,7 @@ export function workspaceRoutes(app: FastifyInstance) {
     const roomId = param(req, 'roomId')
     const input = parse(strict({
       title: text(300), nextAction: z.string().trim().max(500).default(''), assigneeId: agentId.nullish(), attachments: ids,
-      work: workInput.optional(),
+      work: workInput.optional(), referenceIds: ids, priorityId:uuid.optional(),
     }), req.body)
     const result = await idempotent(req, principal, async db => {
       const room = await roomFor(db, principal, roomId, true)
@@ -249,6 +267,8 @@ export function workspaceRoutes(app: FastifyInstance) {
       const taskId = id()
       const target = input.assigneeId ? await permittedAgent(db, roomId, input.assigneeId) : undefined
       let work: WorkRecord['work'] = input.work
+      if (input.priorityId&&!input.referenceIds.includes(input.priorityId)) throw new Problem(400,'invalid_request')
+      if (input.referenceIds.length && !input.work?.sourceMessageId) throw new Problem(400,'invalid_request')
       if (input.work) {
         if (principal.role !== 'owner') throw new Problem(403, 'forbidden_scope')
         if (!target || target.delivery_mode === 'manual') throw new Problem(400, 'invalid_assignee')
@@ -259,6 +279,24 @@ export function workspaceRoutes(app: FastifyInstance) {
         if (input.work.sourceMessageId && !await first(db, 'SELECT id FROM messages WHERE id=? AND room_id=? AND deleted_at IS NULL',
           [input.work.sourceMessageId, roomId])) throw missing()
         if (input.work.permission === 'read_only' && needsFile(input.work.criteria)) throw new Problem(400,'file_scope_conflict')
+        if(input.referenceIds.length) {
+          if(input.work.executor!=='agent') throw new Problem(400,'invalid_request')
+          const refs=unique([input.work.sourceMessageId!,...input.referenceIds])
+          if (refs.length>20 || (await rows(db,'SELECT id FROM messages WHERE room_id=? AND id IN (?) AND deleted_at IS NULL',[roomId,refs])).length!==refs.length)
+            throw new Problem(409,'reference_changed')
+          work={...input.work,referenceIds:refs,priorityId:input.priorityId}
+        }
+        if(input.work.sourceMessageId) {
+          const same = await first(db,`SELECT t.id FROM tasks t JOIN jobs j ON j.task_id=t.id AND j.room_id=t.room_id
+            WHERE t.room_id=? AND t.assignee_id=? AND t.status NOT IN ('done','cancelled')
+              AND j.status IN ('queued','running','awaiting_approval','succeeded')
+              AND JSON_VALUE(j.constraints_json,'$.work.sourceMessageId')=?
+              AND JSON_VALUE(j.constraints_json,'$.work.target')=?
+              AND JSON_VALUE(j.constraints_json,'$.work.criteria')=?
+              AND JSON_VALUE(j.constraints_json,'$.work.executor')=? AND t.title=? LIMIT 1`,
+            [roomId,target.id,input.work.sourceMessageId,input.work.target,input.work.criteria,input.work.executor,input.title])
+          if(same) throw new Problem(409,'open_work_exists')
+        }
         const panel=input.work.panel
         if(panel) {
           if(input.work.delegation || panel.minimum>panel.reviewers.length ||
@@ -460,6 +498,7 @@ export function workspaceRoutes(app: FastifyInstance) {
       const room = await roomFor(db, principal, param(req, 'roomId'), true)
       if (!room.can_post) throw new Problem(403, 'post_forbidden')
       if (!(await first(db, 'SELECT id FROM tasks WHERE id=? AND room_id=?', [taskId, room.id]))) throw missing()
+      if (await first(db, 'SELECT task_id FROM room_local_checks WHERE task_id=?', [taskId])) throw new Problem(409, 'managed_task')
       if (await first(db, "SELECT id FROM jobs WHERE task_id=? AND JSON_VALUE(constraints_json,'$.work.permission') IS NOT NULL", [taskId])) {
         throw new Problem(409, 'managed_task')
       }

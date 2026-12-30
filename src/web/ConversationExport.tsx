@@ -7,8 +7,8 @@ type Selection = { title: string; messages: Message[]; missing: boolean; scope: 
   verify: (use: (fresh: Message[]) => void) => void; verifying: boolean }
 const changed = selectionChanged
 
-export function ExportBar({ title, messages, missing, scope, clear, close, summarize, verify, verifying }: Selection & {
-  clear: () => void; close: () => void; summarize: (fresh: Message[]) => void
+export function ExportBar({ title, messages, missing, scope, clear, close, summarize, assign, verify, verifying }: Selection & {
+  assign?:()=>void; clear: () => void; close: () => void; summarize: (fresh: Message[]) => void
 }) {
   const [bodyOnly, setBodyOnly] = useState(false)
   const count = messages.length
@@ -25,6 +25,7 @@ export function ExportBar({ title, messages, missing, scope, clear, close, summa
       <label title="대화 TXT에서 글 번호, 작성자와 시간 제외">
         <input type="checkbox" checked={bodyOnly} onChange={event => setBodyOnly(event.target.checked)}/>본문만
       </label>
+      {assign&&<button className="outline" disabled={!count||count>20||missing||verifying} onClick={assign}>담당 지정{count>20?' (20건까지)':''}</button>}
       <button className="outline" disabled={!count || missing || verifying} onClick={() => verify(summarize)}><NotebookText size={15}/>회의록 요약</button>
       <button className="primary" disabled={!count || missing || verifying} onClick={() => verify(fresh =>
         saveText(title, '대화', fresh[0], transcript(title, fresh, bodyOnly, scope)))}><Download size={15}/>{verifying ? '확인 중…' : '대화 TXT'}</button>
@@ -32,7 +33,7 @@ export function ExportBar({ title, messages, missing, scope, clear, close, summa
   </section>
 }
 
-export function Minutes({ title, messages, missing, scope, jump, verify, verifying }: Selection & { jump: (id: string) => void }) {
+export function Minutes({ title, messages, missing, scope, jump, assign, verify, verifying }: Selection & { assign?:(m:Message)=>void; jump: (id: string) => void }) {
   const notes = useMemo(() => meetingNotes(messages), [messages])
   if (missing) return <p role="alert" className="error">{changed}</p>
   return <div className="minutes">
@@ -45,10 +46,11 @@ export function Minutes({ title, messages, missing, scope, jump, verify, verifyi
       {notes.map(section => <section key={section.title}>
         <h3>{section.title}</h3>
         {section.items.map(({ message, text }, index) =>
-          <button key={index} onClick={() => jump(message.id)} title="원문으로 이동">
+          <div className="minute-entry" key={index}><button onClick={() => jump(message.id)} title="원문으로 이동">
             <span>{text}</span>
             <small>seq {message.roomSeq} · {speaker(message)} · {timestamp(message)} <ArrowUpRight size={13}/></small>
-          </button>)}
+          </button>
+          {assign&&<button className="assign-note" disabled={verifying} onClick={()=>assign(message)}>담당 지정</button>}</div>)}
       </section>)}
     </div>
     <div className="minutes-footer">

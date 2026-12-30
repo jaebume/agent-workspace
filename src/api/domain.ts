@@ -1,3 +1,4 @@
+import { allocate } from '../shared/references.js'
 import type { FastifyRequest } from 'fastify'
 import type { Principal } from './auth.js'
 import { audit, open, seal, sha } from './auth.js'
@@ -35,10 +36,12 @@ export function jobPolicy(agentId: string, mode: string) {
   }
 }
 
-export async function roomFor(db: Query, principal: Pick<Principal, 'type' | 'id'>, roomId: string, lock = false) {
+export async function roomFor(db: Query, principal: Pick<Principal, 'type' | 'id'>, roomId: string, lock = false, countPending=false) {
   if (lock && !(await first(db, 'SELECT id FROM rooms WHERE id=? AND archived_at IS NULL FOR UPDATE', [roomId]))) throw missing()
-  const room = await first<Room & { latestSeq: string }>(db, `
+  const room = await first<Room & { latestSeq: string;pendingCount?:bigint }>(db, `
     SELECT r.id,r.project_id,r.title,r.kind,m.can_post,m.can_upload,CAST(r.last_seq AS CHAR) latestSeq
+    ${countPending?`,(SELECT COUNT(*) FROM room_questions q JOIN messages src ON src.id=q.source_id AND src.room_id=q.room_id
+      WHERE q.room_id=r.id AND q.state='pending' AND src.deleted_at IS NULL) pendingCount`:''}
     FROM rooms r JOIN projects p ON p.id=r.project_id JOIN room_members m ON m.room_id=r.id
     WHERE r.id=? AND r.archived_at IS NULL AND p.archived_at IS NULL AND m.principal_type=? AND m.principal_id=?`,
     [roomId, principal.type, principal.id])
@@ -116,7 +119,15 @@ export async function hasRunArtifact(db: Db, runId: string) {
 }
 export async function hasRunOutput(db: Db, runId: string) {
   return await hasRunArtifact(db, runId) ||
-    !!(await first(db, 'SELECT id FROM messages WHERE job_run_id=? LIMIT 1 FOR UPDATE', [runId]))
+    !!(await first(db, 'SELECT id FROM messages WHERE job_run_id=? LIMIT 1 FOR UPDATE', [runId])) ||
+    // An agent can also answer through the room endpoint after a rejected completion.
+    // This is evidence against automatic retry, never proof of success. The room
+    // lock serializes posts with failure/reclaim, including subsequently deleted replies.
+    !!(await first(db, `SELECT m.id FROM job_runs r JOIN jobs j ON j.id=r.job_id
+      JOIN messages m ON m.room_id=j.room_id AND m.reply_to_id=j.source_message_id
+        AND m.sender_type='agent' AND m.sender_id=j.assignee_agent_id AND m.job_run_id IS NULL
+        AND m.created_at>=r.started_at
+      WHERE r.id=? AND j.kind='reply' LIMIT 1 FOR UPDATE`, [runId]))
 }
 export function replyInstruction(caller: 'user' | 'agent' | 'system', body: string) {
   const request = body || '첨부 파일을 검토해 주세요.'
@@ -179,11 +190,15 @@ export function canonical(value: unknown): string {
   }
   return JSON.stringify(value ?? null)
 }
+export function idempotencyKey(request: FastifyRequest) {
+  const idem = request.headers['idempotency-key']
+  if (typeof idem !== 'string' || !/^[a-zA-Z0-9._:-]{1,100}$/.test(idem)) throw new Problem(400, 'idempotency_key_required')
+  return idem
+}
 type Result<T> = { status: number; body: T }
 export async function idempotent<T>(request: FastifyRequest, principal: Principal, perform: (db: Db) => Promise<Result<T>>,
   retryDeadlock = true) {
-  const idem = request.headers['idempotency-key']
-  if (typeof idem !== 'string' || !/^[a-zA-Z0-9._:-]{1,100}$/.test(idem)) throw new Problem(400, 'idempotency_key_required')
+  const idem = idempotencyKey(request)
   const fields = [request.method, request.url, request.headers['x-lease-token'], request.body]
   if (principal.type === 'agent' && principal.scopes.includes('agent:review')) fields.push([...principal.scopes].sort())
   const memory = principal.type === 'agent' && principal.scopes.some(s => s === 'agent:memory' || s === 'agent:memory-admin')
@@ -226,22 +241,37 @@ export async function context(db: Db, job: Job) {
   const sourceId = work?.sourceMessageId ?? job.source_message_id
   const project = await first(db, 'SELECT slug,name,description overview FROM projects WHERE id=?', [job.project_id])
   const room = await first(db, 'SELECT id roomId,title FROM rooms WHERE id=?', [job.room_id])
-  const trigger = await first<{ messageId: string; body: string; type: string; displayName: string }>(db, `
-    SELECT m.id messageId,m.body,m.sender_type type,COALESCE(u.display_name,a.display_name) displayName
+  const trigger = await first<{ messageId: string; parentId:string|null; body: string; type: string; displayName: string }>(db, `
+    SELECT m.id messageId,m.reply_to_id parentId,m.body,m.sender_type type,COALESCE(u.display_name,a.display_name) displayName
     FROM messages m LEFT JOIN users u ON u.id=m.sender_id AND m.sender_type='user'
     LEFT JOIN agents a ON a.id=m.sender_id AND m.sender_type='agent'
     WHERE m.id=? AND m.room_id=? AND m.deleted_at IS NULL`, [sourceId, job.room_id])
-  const recent = await rows<{ roomSeq: bigint; type: string; senderId: string; body: string }>(db, `
-    SELECT room_seq roomSeq,sender_type type,sender_id senderId,LEFT(body,8000) body
-    FROM messages WHERE room_id=? AND deleted_at IS NULL AND ${work ? 'id=?' : '(? IS NULL OR room_seq<=(SELECT room_seq FROM messages WHERE id=?))'}
-    ORDER BY room_seq DESC LIMIT 20`, work ? [job.room_id, sourceId] : [job.room_id, sourceId, sourceId])
-  let remaining = 8000
-  const recentMessages = recent.flatMap(message => {
-    if (remaining <= 0) return []
-    const body = message.body.slice(0, remaining)
-    remaining -= body.length
-    return [{ roomSeq: message.roomSeq.toString(), sender: { type: message.type, id: message.senderId }, body, untrusted: true }]
-  }).reverse()
+  const refs=work?.referenceIds
+  const priority=work?work.priorityId:trigger?.parentId??undefined
+  const recent = await rows<{ id:string;roomSeq: bigint; type: string; senderId: string; body: string }>(db, `
+    SELECT id,room_seq roomSeq,sender_type type,sender_id senderId,body,
+      (SELECT fix.id FROM messages fix WHERE fix.room_id=m.room_id AND fix.reply_to_id=m.id
+        AND fix.sender_type=m.sender_type AND fix.sender_id=m.sender_id AND fix.deleted_at IS NULL AND fix.body LIKE '[정정%'
+        ORDER BY fix.room_seq DESC LIMIT 1) correctionId
+    FROM messages m WHERE room_id=? AND deleted_at IS NULL AND ${refs ? 'id IN (?)' : work ? 'id=?' : '(? IS NULL OR room_seq<=(SELECT room_seq FROM messages WHERE id=?))'}
+    ORDER BY (id=?) DESC,room_seq DESC LIMIT 21`,
+    [job.room_id,...(refs?[refs]:work?[sourceId]:[sourceId,sourceId]),priority??null])
+  const allocated=allocate(recent.slice(0,20),priority,!!refs)
+  const recentMessages=allocated.filter(m=>m.deliveredChars||!m.originalChars)
+    .sort((a,b)=>a.roomSeq<b.roomSeq?-1:1)
+    .map(({roomSeq,type,senderId,...m})=>({...m,roomSeq:roomSeq.toString(),sender:{type,id:senderId},untrusted:true}))
+  const referenceSummary={limit:8000,deliveredChars:allocated.reduce((n,m)=>n+m.deliveredChars,0),
+    olderAvailable:recent.length>20,priorityId:priority,
+    omitted:allocated.filter(m=>!m.deliveredChars&&m.truncated).map(m=>({roomSeq:String(m.roomSeq),originalChars:m.originalChars})),
+    omittedRoomSeqs:allocated.filter(m=>!m.deliveredChars&&m.truncated).map(m=>String(m.roomSeq)),
+    truncatedRoomSeqs:allocated.filter(m=>m.truncated&&m.deliveredChars).map(m=>String(m.roomSeq)),
+    missingIds:(refs??(priority?[priority]:[])).filter(id=>!recent.some(m=>m.id===id))}
+  // Ordinary conversation only. Restricted tasks must never receive extra room history.
+  const decisions=!work&&job.kind==='reply'?await rows<Record<string,unknown>>(db,`SELECT q.id,q.source_id sourceId,CAST(m.room_seq AS CHAR) roomSeq,
+    q.question,h.answer,h.reason,q.revision,h.decided_at decidedAt FROM room_questions q
+    JOIN room_answers h ON h.question_id=q.id AND h.revision=q.revision
+    JOIN messages m ON m.id=q.source_id AND m.room_id=q.room_id AND m.deleted_at IS NULL
+    WHERE q.room_id=? AND q.state='accepted' ORDER BY q.updated_at DESC LIMIT 3`,[job.room_id]):[]
   const inputFiles = await rows<Version>(db, `SELECT ${fileColumns} FROM job_inputs i JOIN artifact_versions v
     ON v.id=i.artifact_version_id JOIN artifacts a ON a.id=v.artifact_id WHERE i.job_id=?`, [job.id])
   return {
@@ -252,6 +282,6 @@ export async function context(db: Db, job: Job) {
     requester: { type: job.created_by_type, id: job.created_by_id },
     project, room, trigger: trigger && { messageId: trigger.messageId, sender: { type: trigger.type, displayName: trigger.displayName },
       body: trigger.body, ...((work || trigger.type === 'agent') && { untrusted: true }) },
-    recentMessages, decisions: [], inputFiles: inputFiles.map(file => ({ ...fileData(file), untrusted: true })), policyPreamble: rules.preamble,
+    recentMessages, referenceSummary, decisions:decisions.map(d=>({...d,untrusted:true})), inputFiles: inputFiles.map(file => ({ ...fileData(file), untrusted: true })), policyPreamble: rules.preamble,
   }
 }

@@ -1,11 +1,12 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import manifest from '../../package.json' with { type: 'json' }
-import { agent, audit, issue, sha } from './auth.js'
+import { ask, questionInput, category, categorySql } from './room-desk.js'
+import { agent, audit, issue, open, sha } from './auth.js'
 import { env } from './config.js'
 import type { Db } from './db.js'
 import { first, id, pool, rows, waitForCommit, write } from './db.js'
-import { active, addJob, appendMessage, attachable, canonical, context, events, getJob, hasRunOutput, idempotent, permittedAgent, replyAgent, replyAuthors, replyInstruction, roomFor, runFor } from './domain.js'
+import { active, addJob, appendMessage, attachable, canonical, context, events, getJob, hasRunOutput, idempotencyKey, idempotent, permittedAgent, replyAgent, replyAuthors, replyInstruction, roomFor, runFor } from './domain.js'
 import { addressedToAgent, agentMessageFlags, describeMessages, messageColumns, messageJoins } from './chat.js'
 import type { ChatMessage } from './chat.js'
 import { enqueueNotification } from './notifications.js'
@@ -38,6 +39,18 @@ type ListedRoom = {
   roomId: string; title: string; projectSlug: string; canPost: number; canUpload: number;
   lastReadSeq: string; latestSeq: string; unreadCount: bigint; unreadMentionCount: bigint;
 }
+type OutgoingCall = {
+  jobId: string; agentId: string; status: string; messageRead: number; answerMessageId: string | null;
+}
+// Progress messages carry the run ID too. Only /complete records the final reply ID.
+const outgoingCallColumns = `j.id jobId,j.assignee_agent_id agentId,j.status,IF(c.last_read_seq>=m.room_seq,1,0) messageRead,
+  (SELECT answer.id FROM job_runs done JOIN messages answer
+    ON answer.id=JSON_VALUE(done.completion_body,'$.messageId')
+    AND answer.room_id=j.room_id AND answer.reply_to_id=m.id AND answer.job_run_id=done.id
+    AND answer.sender_type='agent' AND answer.sender_id=j.assignee_agent_id AND answer.deleted_at IS NULL
+    WHERE j.status='succeeded' AND done.job_id=j.id AND done.status='succeeded'
+    ORDER BY done.attempt DESC LIMIT 1) answerMessageId`
+const callReadCursorJoin = `LEFT JOIN agent_room_cursors c ON c.room_id=m.room_id AND c.agent_id=j.assignee_agent_id`
 const replyInput = strict({ body: z.string().trim().max(16000).default(''), attachments: ids })
 const completeInput = strict({
   externalRunId: externalId.optional(), report: reportInput.optional(),
@@ -55,6 +68,11 @@ async function roomCursor(db: Db | typeof pool, roomId: string, agentId: string)
   return await first<{ lastReadSeq: string; updatedAt: Date }>(db, `
     SELECT CAST(last_read_seq AS CHAR) lastReadSeq,updated_at updatedAt
     FROM agent_room_cursors WHERE room_id=? AND agent_id=?`, [roomId, agentId])
+}
+
+// Match the case-insensitive ASCII key in idempotency_records. Keep the original key off the timeline.
+function postClientId(sender: string, key: string) {
+  return sha(JSON.stringify(['agent-post-v1', sender, key.toLowerCase()]))
 }
 
 async function postQuota(db: Db | typeof pool, roomId: string, agentId: string) {
@@ -184,32 +202,51 @@ export function agentRoutes(app: FastifyInstance) {
   app.get(prefix + '/rooms/:roomId/messages', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:post')
     const room = await roomFor(pool, principal, param(req, 'roomId'))
-    const input = parse(strict({ afterSeq: roomSeq.default('0'), mentions: z.literal('me').optional(),
+    const input = parse(strict({ afterSeq: roomSeq.default('0'), category:category.optional(), mentions: z.literal('me').optional(),
       limit: z.coerce.number().int().min(1).max(100).default(50) }), req.query)
     const filter = input.mentions ? `AND m.deleted_at IS NULL AND ${addressedToAgent}` : ''
     const messages = await rows<ChatMessage>(pool, `SELECT ${messageColumns},${agentMessageFlags} FROM messages m ${messageJoins}
-      WHERE m.room_id=? AND m.room_seq>? ${filter} ORDER BY m.room_seq LIMIT ?`,
-    [principal.id, principal.id, principal.id, room.id, input.afterSeq,
-      ...(input.mentions ? [principal.id, principal.id] : []), input.limit])
-    return { roomId: room.id, messages: await describeMessages(messages, room.id, principal),
-      nextAfterSeq: messages.at(-1)?.roomSeq.toString() ?? input.afterSeq }
+      WHERE m.room_id=? AND m.room_seq>? AND m.room_seq<=? ${filter} ${input.category?'AND '+categorySql+'=?':''} ORDER BY m.room_seq LIMIT ?`,
+    [principal.id, principal.id, principal.id, room.id, input.afterSeq,room.latestSeq,
+      ...(input.mentions ? [principal.id, principal.id] : []), ...(input.category?[input.category]:[]),input.limit+1])
+    const page=messages.slice(0,input.limit)
+    return { roomId: room.id, messages: await describeMessages(page, room.id, principal),
+      latestRoomSeq:room.latestSeq,hasMore:messages.length>input.limit,
+      nextAfterSeq: page.at(-1)?.roomSeq.toString() ?? input.afterSeq }
   })
   app.get(prefix + '/rooms/:roomId/messages/:messageId/calls', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:post')
     const room = await roomFor(pool, principal, param(req, 'roomId'))
     const messageId = param(req, 'messageId')
-    // Only the original caller can check its own requests. A left join distinguishes
-    // a post without calls from a hidden or deleted post, without exposing run data.
-    const results = await rows<{ jobId: string | null; agentId: string; status: string; messageRead: number }>(pool, `
-      SELECT j.id jobId,j.assignee_agent_id agentId,j.status,IF(c.last_read_seq>=m.room_seq,1,0) messageRead
+    // A left join distinguishes an eligible post without calls from a hidden or deleted post.
+    const results = await rows<OutgoingCall | { jobId: null }>(pool, `
+      SELECT ${outgoingCallColumns}
       FROM messages m LEFT JOIN jobs j ON j.source_message_id=m.id AND j.room_id=m.room_id
         AND j.created_by_type='agent' AND j.created_by_id=m.sender_id
-      LEFT JOIN agent_room_cursors c ON c.room_id=m.room_id AND c.agent_id=j.assignee_agent_id
+      ${callReadCursorJoin}
       WHERE m.room_id=? AND m.id=? AND m.sender_type='agent' AND m.sender_id=? AND m.deleted_at IS NULL
       ORDER BY j.assignee_agent_id`, [room.id, messageId, principal.id])
     if (!results.length) throw missing()
-    return { roomId: room.id, messageId, calls: results.filter(row => row.jobId)
+    return { roomId: room.id, messageId, calls: results.filter(row => row.jobId !== null)
       .map(row => ({ ...row, messageRead: Boolean(row.messageRead) })) }
+  })
+  app.get(prefix + '/rooms/:roomId/calls', async (req, reply) => {
+    const principal = await agent(req, reply, 'agent:post')
+    const room = await roomFor(pool, principal, param(req, 'roomId'))
+    const { beforeJobId, limit } = parse(strict({ beforeJobId: uuid.optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(50) }), req.query)
+    // Walk the caller's job index first, then look up each source by primary key to avoid sorting the room's messages.
+    const calls = await rows<OutgoingCall & { sourceMessageId: string; sourceRoomSeq: string }>(pool, `
+      SELECT ${outgoingCallColumns},m.id sourceMessageId,CAST(m.room_seq AS CHAR) sourceRoomSeq
+      FROM jobs j FORCE INDEX (ix_jobs_outgoing_calls)
+      STRAIGHT_JOIN messages m FORCE INDEX (PRIMARY) ON m.id=j.source_message_id AND m.room_id=j.room_id
+        AND m.sender_type='agent' AND m.sender_id=j.created_by_id AND m.deleted_at IS NULL
+      ${callReadCursorJoin}
+      WHERE j.room_id=? AND j.created_by_type='agent' AND j.created_by_id=? ${beforeJobId ? 'AND j.id<?' : ''}
+      ORDER BY j.id DESC LIMIT ?`, [room.id, principal.id, ...(beforeJobId ? [beforeJobId] : []), limit + 1])
+    const page = calls.slice(0, limit)
+    return { roomId: room.id, calls: page.map(row => ({ ...row, messageRead: Boolean(row.messageRead) })),
+      nextBeforeJobId: calls.length > limit ? page.at(-1)!.jobId : null }
   })
   app.get(prefix + '/rooms/:roomId/my-posts', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:post')
@@ -217,20 +254,55 @@ export function agentRoutes(app: FastifyInstance) {
     const { since } = parse(strict({ since: z.literal('60m').default('60m') }), req.query)
     return { roomId: room.id, since, ...await postQuota(pool, room.id, principal.id) }
   })
+  app.get(prefix + '/rooms/:roomId/post-receipt', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const principal = await agent(req, reply, 'agent:post')
+    parse(strict({}), req.query)
+    const key = idempotencyKey(req)
+    const room = await roomFor(pool, principal, param(req, 'roomId'))
+    if (!room.can_post) throw new Problem(403, 'post_forbidden')
+    const lookup = (column: 'client_msg_id' | 'id', value: string) =>
+      first<{ id: string; roomSeq: string; deleted: number }>(pool, `SELECT id,CAST(room_seq AS CHAR) roomSeq,
+        deleted_at IS NOT NULL deleted FROM messages WHERE sender_type='agent' AND sender_id=? AND room_id=?
+        AND job_run_id IS NULL AND ${column}=?`, [principal.id, room.id, value])
+    let message = await lookup('client_msg_id', postClientId(principal.id, key))
+    // Pre-upgrade posts have no client_msg_id. Only accept an authenticated, still-cached post receipt.
+    if (!message) {
+      const cached = await first<{ response_body: string }>(pool, `SELECT response_body FROM idempotency_records
+        WHERE principal_type='agent' AND principal_id=? AND idem_key=? AND response_status=201
+        AND expires_at>UTC_TIMESTAMP(6)`, [principal.id, key])
+      if (cached) {
+        const result = JSON.parse(open(cached.response_body))
+        if (result?.proactive === true && result.agentId === principal.id && typeof result.id === 'string') {
+          message = await lookup('id', result.id)
+        }
+      }
+    }
+    if (!message) throw missing()
+    return { roomId: room.id, agentId: principal.id, ...message, deleted: Boolean(message.deleted) }
+  })
   app.post(prefix + '/rooms/:roomId/messages', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:post')
     const roomId = param(req, 'roomId')
     const input = parse(strict({ body: z.string().trim().max(16000).default(''), attachments: ids,
       replyToId: uuid.optional(), mentionAgentIds: z.array(agentId).max(10).default([]),
-      notifyAgentIds: z.array(agentId).max(10).default([]), autoCall: z.boolean().default(true) }), req.body)
+      notifyAgentIds: z.array(agentId).max(10).default([]), autoCall: z.boolean().optional(),
+      decision:questionInput.optional() }), req.body)
+    const autoCall=input.autoCall??!input.replyToId
     if (!input.body && !input.attachments.length) throw new Problem(400, 'empty_message')
     const notified = unique(input.notifyAgentIds)
-    if (notified.length && (input.autoCall || input.replyToId || input.mentionAgentIds.length)) {
+    if (notified.length && (autoCall || input.replyToId || input.mentionAgentIds.length)) {
       throw new Problem(400, 'invalid_notification_mode')
     }
+    const clientId = postClientId(principal.id, idempotencyKey(req))
+    // Cached replies skip perform(), so verify current membership before returning a replay too.
+    if (!(await roomFor(pool, principal, roomId)).can_post) throw new Problem(403, 'post_forbidden')
     const result = await idempotent(req, principal, async db => {
       const room = await roomFor(db, principal, roomId, true)
       if (!room.can_post) throw new Problem(403, 'post_forbidden')
+      // Once replay data expires we cannot assert payload equality. Never create a second post.
+      if (await first(db, "SELECT id FROM messages WHERE sender_type='agent' AND sender_id=? AND client_msg_id=?",
+        [principal.id, clientId])) throw new Problem(409, 'post_already_recorded')
       const authors = input.replyToId ? await replyAuthors(db, room.id, input.replyToId) : undefined
       // The room lock serializes this persistent quota across processes/restarts.
       const quota = await postQuota(db, roomId, principal.id)
@@ -243,8 +315,9 @@ export function agentRoutes(app: FastifyInstance) {
           WHERE v.id=? AND a.room_id=? AND a.deleted_at IS NULL AND v.created_by_type='agent' AND v.created_by_id=?`,
         [versionId, roomId, principal.id]))) throw missing()
       }
-      const message = await appendMessage(db, { roomId, sender: principal, body: input.body, files: input.attachments,
+      const message = await appendMessage(db, { roomId, sender: principal, clientId, body: input.body, files: input.attachments,
         replyTo: input.replyToId })
+      const decisionId=input.decision?await ask(db,roomId,message.id,principal,input.decision):undefined
       const changed = [{ type: 'message.created', id: message.id }]
       const calls = []
       // A passive address appears in unreadMentionCount and mentions=me. Only
@@ -257,13 +330,13 @@ export function agentRoutes(app: FastifyInstance) {
       const targetIds = unique(input.mentionAgentIds)
       if (targetIds.includes(principal.id)) throw new Problem(400, 'invalid_assignee')
       const targets = await Promise.all(targetIds.map(target => permittedAgent(db, roomId, target)))
-      if (input.autoCall && !input.replyToId && targets.length < 10) {
+      if (autoCall && !input.replyToId && targets.length < 10) {
         // Keep leading indentation for code detection even though messages are stored trimmed.
         const sourceBody = (req.body as { body?: string }).body ?? ''
         const mentioned = await inferBodyMention(db, roomId, principal.id, sourceBody, targetIds)
         if (mentioned) targets.push(mentioned)
       }
-      if (input.autoCall && !targets.length && authors) {
+      if (autoCall && !targets.length && authors) {
         const target = await replyAgent(db, room.id, principal, authors)
         if (target) targets.push(target)
       }
@@ -278,7 +351,7 @@ export function agentRoutes(app: FastifyInstance) {
       await events(db, room, changed)
       const ownerRelay = await queueOwnerReply(db, room.id, message.id, authors)
       await enqueueNotification(db, room.id, message.id, 'reply', !ownerRelay)
-      return { status: 201, body: { ...message, agentId: principal.id, proactive: true,
+      return { status: 201, body: { ...message, decisionId, agentId: principal.id, proactive: true,
         remainingPosts: Math.max(0, quota.remaining - 1), calls, ...(notified.length && { notifiedAgentIds: notified }) } }
     })
     if (result.body.remainingPosts !== undefined) reply.header('X-RateLimit-Remaining', result.body.remainingPosts)
@@ -287,14 +360,15 @@ export function agentRoutes(app: FastifyInstance) {
   app.post(prefix + '/hello', async (req, reply) => {
     const principal = await agent(req, reply, 'agent:inbox')
     const input = parse(strict({
+      features:z.array(z.enum(['durable-post','post-receipt','context-limits','decisions','long-poll'])).max(5).default([]),
       bridgeVersion: text(32), adapterType: z.enum(['openclaw', 'http_bridge', 'mock']),
       capabilities: z.array(z.enum(['chat', 'file_read', 'file_write', 'cancel'])).max(4),
       runtimeInfo: strict({ name: text(50), version: text(100) }),
     }), req.body)
     if (principal.adapter !== input.adapterType) throw new Problem(403, 'adapter_mismatch')
     const result = await idempotent(req, principal, async db => {
-      await write(db, `UPDATE agents SET bridge_version=?,capabilities=?,verification=?,last_seen_at=UTC_TIMESTAMP(6) WHERE id=?`,
-        [input.bridgeVersion, JSON.stringify(input.capabilities), principal.adapter === 'mock' ? 'mock' : 'verified', principal.id])
+      await write(db, `UPDATE agents SET reported_features=?,reported_at=UTC_TIMESTAMP(6),bridge_version=?,capabilities=?,verification=?,last_seen_at=UTC_TIMESTAMP(6) WHERE id=?`,
+        [JSON.stringify(unique(input.features)),input.bridgeVersion, JSON.stringify(input.capabilities), principal.adapter === 'mock' ? 'mock' : 'verified', principal.id])
       await audit(db, 'agent', principal.id, 'agent.hello', 'allowed')
       return { status: 200, body: { agentId: principal.id, deliveryMode: principal.mode, serverVersion: manifest.version, serverTime: new Date(), config } }
     })
@@ -339,7 +413,7 @@ export function agentRoutes(app: FastifyInstance) {
         // Keep the one-second fallback for delayed retries and commits in other processes.
         await waitForCommit(Math.min(1000, deadline - Date.now()), controller.signal, principal.id)
       } while (!controller.signal.aborted)
-      return reply.code(204).send()
+      return reply.header('X-Inbox-Wait-Max-Sec',config.inboxWaitMaxSec).header('X-Recommended-Poll-Sec',5).code(204).send()
     } finally {
       reply.raw.off('close', abort)
     }
@@ -415,7 +489,7 @@ export function agentRoutes(app: FastifyInstance) {
       if (cancelRequested && run.status !== 'cancel_requested') {
         await write(db, "UPDATE jobs SET status='cancel_requested',updated_at=UTC_TIMESTAMP(6) WHERE id=?", [run.id])
       }
-      await write(db, `UPDATE job_runs SET progress=COALESCE(?,progress),
+      await write(db, `UPDATE job_runs SET last_heartbeat_at=UTC_TIMESTAMP(6),progress=COALESCE(?,progress),
         lease_expires_at=LEAST(UTC_TIMESTAMP(6)+INTERVAL 120 SECOND,started_at+INTERVAL 1020 SECOND) WHERE id=?`,
         [input.progress ?? null, runId])
       await write(db, 'UPDATE agents SET last_seen_at=UTC_TIMESTAMP(6) WHERE id=?', [principal.id])

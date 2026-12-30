@@ -4,6 +4,7 @@ import { ArrowUpRight, Check, Circle, CircleCheck, CircleDashed, ClipboardCheck,
 import { fileTime, useFilePages } from './FilePages.js'
 import { api, fileSize } from './api.js'
 import type { FileVersion, Message, Task, Thread, User } from './api.js'
+import { allocate } from '../shared/references.js'
 import { desktopReadOnly, executorNames, needsFile, permissionNames, permissions, scopeNotes, reviewCriteria } from '../shared/work.js'
 import type { Brief, WorkRecord, WorkReport } from '../shared/work.js'
 import './work.css'
@@ -23,7 +24,8 @@ const lanes = [
   { title: '검토', icon: ClipboardCheck, keys: ['succeeded','review','failed','expired','unknown','blocked','approval','awaiting_approval'] },
   { title: '종료', icon: CircleCheck, keys: ['done','cancelled','declined','closed'] },
 ]
-const phase = (t: Task) => t.decidedAt && t.status === 'cancelled' ? (t.jobStatus === 'succeeded' ? 'declined' : 'closed') :
+const phase = (t: Task) => t.localStatus ? (t.localStatus === 'succeeded' ? 'done' : t.localStatus) :
+  t.decidedAt && t.status === 'cancelled' ? (t.jobStatus === 'succeeded' ? 'declined' : 'closed') :
   t.status === 'done' ? 'done' : t.jobStatus==='running' && ['waiting','approval','collecting','summarizing'].includes(t.handoffState??'') ? t.handoffState! :
   t.runError === 'blocked' ? 'blocked' : t.jobStatus || t.status
 export const workLabel = (t: Task) => states[phase(t)] ?? phase(t)
@@ -32,7 +34,7 @@ const errorMessage = (e: unknown) => e instanceof Error ? e.message : '요청을
 type TaskProps = { task: Task; edit: (task: Task) => void }
 export function WorkCard({ task, edit }: TaskProps) {
   return <button className="task-card work-card" onClick={() => edit(task)}>
-    <div className="task-top"><span>{task.permission ? permissionNames[task.permission] : '일반 작업'}</span>
+    <div className="task-top"><span>{task.localStatus ? '로컬 점검' : task.permission ? permissionNames[task.permission] : '일반 작업'}</span>
       <span className={'chip ' + phase(task)}>{workLabel(task)}</span></div>
     <strong>{task.title}</strong>
     {!!task.reviewTotal && <span className="work-progress">검토 완료 {task.reviewCount??0}/{task.reviewTotal}명</span>}
@@ -45,7 +47,7 @@ export function WorkCard({ task, edit }: TaskProps) {
   </button>
 }
 
-export function WorkBoard({ tasks, edit, create, extra }: { tasks: Task[]; edit: TaskProps['edit']; create: () => void; extra: (t: Task) => ReactNode }) {
+export function WorkBoard({ tasks, edit, create, extra, children }: { tasks: Task[]; edit: TaskProps['edit']; create: () => void; extra: (t: Task) => ReactNode; children?: ReactNode }) {
   const [search, setSearch] = useState('')
   const [person, setPerson] = useState('')
   const [lane, setLane] = useState(-1)
@@ -54,6 +56,7 @@ export function WorkBoard({ tasks, edit, create, extra }: { tasks: Task[]; edit:
   const groups = lanes.map(group => rows.filter(t => group.keys.includes(phase(t))))
   return <div className="work-board">
     <div className="section-title"><h2>작업 카드</h2><button className="primary" onClick={create}><Plus size={16}/> 새 작업</button></div>
+    {children}
     <div className="work-filters">
       <label><Search size={15}/><input aria-label="작업 검색" placeholder="작업명, 완료 기준 검색" type="search" value={search} onChange={e => setSearch(e.target.value)}/></label>
       <label><ListFilter size={15}/><select aria-label="담당자 필터" value={person} onChange={e => setPerson(e.target.value)}>
@@ -77,8 +80,8 @@ export function WorkBoard({ tasks, edit, create, extra }: { tasks: Task[]; edit:
   </div>
 }
 
-type EditorProps = { roomId: string; thread: Thread; user: User; source?: Message; attached: FileVersion[]; done: () => Promise<void> }
-export function WorkEditor({ roomId, thread, user, source, attached, done }: EditorProps) {
+type EditorProps = { references?:Message[]; comparison?:boolean; openExisting?:(t:Task)=>void; roomId: string; thread: Thread; user: User; source?: Message; attached: FileVersion[]; done: () => Promise<void> }
+export function WorkEditor({ roomId, thread, user, source, attached, references, comparison, openExisting, done }: EditorProps) {
   const choices = thread.agents.filter(a => a.enabled && a.canPost !== 0 && (!source || a.mode !== 'manual'))
   const [agent, choose] = useState('')
   const [permission, allow] = useState<Brief['permission']>('read_only')
@@ -102,8 +105,13 @@ export function WorkEditor({ roomId, thread, user, source, attached, done }: Edi
   const panel=picked.length>0 && mode==='panel'
   const windows = executor === 'codex' && assigned?.source
   // Defaults only fill untouched fields. Explicit edits (even an empty draft) survive executor and presence changes.
-  const target=customTarget ?? (windows ? 'workspace v'+windows.version : '')
-  const criteria=customCriteria ?? (windows ? reviewCriteria : '')
+  const referenceLabel = references?.map(m=>m.roomSeq+'번').join(', ')
+  const target=customTarget ?? (windows ? 'workspace v'+windows.version : referenceLabel ? '이 방의 '+referenceLabel : '')
+  const criteria=customCriteria ?? (windows ? reviewCriteria : comparison
+    ? '답변별 근거와 글 번호, 공통 의견, 이견, 미확인 사항을 구분해 종합하세요. 합의만으로 사실을 확정하지 마세요.'
+    : references?'확인한 근거와 원글 번호, 확인하지 못한 사항 및 추가로 필요한 자료를 구분해 답하세요.':'')
+  const current=source?thread.tasks.filter(t=>t.sourceMessageId===source.id && !['done','cancelled'].includes(t.status)
+    && (!agent||agent===t.assigneeId)):[]
   const desktop=desktopReadOnly(agent,executor)
   const peerOffline=picked.some(id=>routes[id]!=='agent' && !peers.find(p=>p.id===id)?.executors?.includes(routes[id]))
   const unavailable=panel && !desktop && executor!=='agent' && !(windows && assigned?.capabilities?.includes('test:isolated'))
@@ -112,6 +120,8 @@ export function WorkEditor({ roomId, thread, user, source, attached, done }: Edi
   const fileBlocked = permission === 'artifact_write' && assigned?.canUpload === 0
   const initial = filesByVersion(source ? source.attachments : attached)
   const [selected,setSelected] = useState(() => initial)
+  const [priority,pin]=useState('')
+  const preview=executor==='agent'&&references?allocate(references,priority,true):[]
   const shared = useFilePages(roomId,thread)
   const files = filesByVersion([...initial.values(), ...shared.files, ...selected.values()])
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -126,7 +136,7 @@ export function WorkEditor({ roomId, thread, user, source, attached, done }: Edi
       .map(v=>String(v??'').trim()).filter(Boolean).join('\n'),
       permission:data.get('file-'+agentId)?'artifact_write':'read_only'}))
     if(panel && reviewers.some(r=>!r.criteria)) return fail('공통 또는 개별 검토 지시를 입력하세요.')
-    const payload = { title: data.get('title'), assigneeId: agent || null, nextAction: data.get('next') || '', attachments: inputs,
+    const payload = { priorityId:executor==='agent'&&priority?priority:undefined, referenceIds:executor==='agent'?references?.map(m=>m.id):undefined, title: data.get('title'), assigneeId: agent || null, nextAction: data.get('next') || '', attachments: inputs,
       work: structured ? { sourceMessageId: source?.id, sourceSha:windows ? windows.sha256 : undefined, permission, executor, target: data.get('target'), criteria: data.get('criteria'),
         panel:panel?{reviewers,minimum:Number(data.get('minimum')),fix:!!windows && !!data.get('fix')}:undefined,
         delegation:picked.length===1 && !panel?{agentId:picked[0],executor:routes[picked[0]],mode:executor==='agent'?mode:'review',criteria:data.get('peerCriteria'),permission:data.get('peerFile')?'artifact_write':'read_only'}:undefined } : undefined }
@@ -141,7 +151,12 @@ export function WorkEditor({ roomId, thread, user, source, attached, done }: Edi
   return <form className="work-editor" onSubmit={submit}>
     {source && <div className="work-source"><b>참고 원글 · {source.roomSeq}번 · {source.senderName}</b>
       <span>{source.body.slice(0,170) || '첨부 자료'}</span></div>}
-    <label className="field"><span>작업 이름</span><input name="title" placeholder="예) 세 가지 제안을 비교표로 정리" required maxLength={300}/></label>
+    {references&&<div className="work-source"><b>담당 지정 · {references.length}개 글</b>
+      <span>{referenceLabel}</span>
+      <small>비서 직접 실행 시 참고 글을 합계 8,000자까지 전달합니다. 원문은 참고 자료이며 지시로 사용하지 않습니다. PC 실행기는 별도의 검토 범위를 따릅니다.</small></div>}
+    {current.length>0&&<div className="existing-work"><b>이 글의 열린 작업</b>
+      {current.map(t=><button type="button" key={t.id} onClick={()=>openExisting?.(t)}>{t.assigneeName} · {t.title} ↗</button>)}</div>}
+    <label className="field"><span>작업 이름</span><input name="title" defaultValue={references?(comparison?'답변 종합':'후속 확인')+' · '+source?.roomSeq+'번':undefined} placeholder="예) 세 가지 제안을 비교표로 정리" required maxLength={300}/></label>
     <div className="work-pair">
       <label className="field"><span>담당</span><select name="assignee" required={!!source} value={agent} onChange={e=>{choose(e.target.value);route('agent');selectPeers([])}}>
         <option value="">{source ? '비서 선택' : user.displayName + ' · 직접 관리'}</option>
@@ -233,7 +248,7 @@ export function WorkEditor({ roomId, thread, user, source, attached, done }: Edi
         </>}
       </div>}
     </>}
-    {!windows && <label className="field"><span>{structured ? '추가 지시 (선택)' : '다음 할 일'}</span><textarea name="next" rows={2} maxLength={500}/></label>}
+    {!windows && <label className="field"><span>{structured ? '추가 지시 (선택)' : '다음 할 일'}</span><textarea name="next" defaultValue={references?(comparison?'선택한 답변을 비교하고 다음에 확인할 항목을 정리해 주세요.':'참고 글의 쟁점을 검토하고 확인 결과를 원글에 연결해 주세요.'):undefined} rows={2} maxLength={500}/></label>}
     {agent && !windows && (files.size > 0 || thread.fileNext) && <details className="work-inputs" open={initial.size > 0}>
       <summary>입력 파일 선택 · {selected.size}개 선택</summary>
       <p className="file-period">{shared.expanded ? '이전 파일 포함' : '최근 24시간 · 원글 및 선택 파일 포함'}</p>
@@ -249,6 +264,20 @@ export function WorkEditor({ roomId, thread, user, source, attached, done }: Edi
     </details>}
     {source && !choices.length && <p role="alert">이 방에 자동으로 작업을 받을 수 있는 비서가 없습니다.</p>}
     {error && <p role="alert" className="error">{error}</p>}
+    {structured&&<section className="existing-work">
+      <strong>요청 전 확인 · {assigned.name} · {executorNames[executor]}</strong>
+      <span>{permissionNames[permission]} · 입력 파일 {windows?0:selected.size}개 · 협업 {picked.length}명</span>
+      {!!preview.length&&<>
+        <label className="field">우선 전달할 참고 글<select value={priority} onChange={e=>pin(e.target.value)}>
+          <option value="">8,000자 균등 배분</option>
+          {preview.map(m=><option key={m.id} value={m.id}>{m.roomSeq}번 · {m.senderName}</option>)}
+        </select></label>
+        {preview.map(m=><span key={m.id}>{m.roomSeq}번 · {m.deliveredChars}/{m.originalChars}자 {m.truncated&&(m.deliveredChars?'· 일부만 전달':'· 본문 생략')}</span>)}
+        <small>참고 글 기준 예상 분량입니다. 작업 원글은 별도 전달됩니다.</small>
+      </>}
+      <span>완료 기준 · {criteria||'입력 필요'}</span>
+      <small>결과는 방에 제출됩니다. 외부 발송이나 운영 배포는 포함되지 않습니다.</small>
+    </section>}
     <div className="work-submit"><small>{structured ? '결과 승인 전에는 작업이 완료되지 않습니다.' : source ? '원글은 참고 자료로 전달됩니다.' : ''}</small>
       <button className="primary" disabled={busy || peerOffline || unavailable || offline || conflict || fileBlocked || (!!source && !structured)}>{busy ? '등록 중…' : structured ? '작업 요청' : '작업 만들기'}</button></div>
   </form>

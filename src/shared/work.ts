@@ -27,6 +27,8 @@ export type Brief = {
   followUp?: {parentTaskId:string; reportId:string; reportSha256:string; designs?:{id:string;sha256:string}[]; reviewedSource:ReviewSource}
   source?: ReviewSource
   sourceMessageId?: string
+  referenceIds?: string[]
+  priorityId?: string
   permission: typeof permissions[number]
   executor: typeof executors[number]
   target: string

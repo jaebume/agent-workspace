@@ -18,6 +18,7 @@ import { ownerNotificationRoutes } from './owner-notifications.js'
 import { missing, Problem } from './problem.js'
 import { streamRoutes } from './stream.js'
 import { workspaceRoutes } from './workspace.js'
+import { localRoomRoutes } from './local-room.js'
 import { startWorker } from '../worker/index.js'
 
 export async function buildApp(options: { worker?: boolean; logger?: boolean } = {}) {
@@ -58,8 +59,14 @@ export async function buildApp(options: { worker?: boolean; logger?: boolean } =
       req.log.error({ code: error.code, errno: error.errno, route: req.routeOptions.url }, 'Request failed')
       result = new Problem(500, 'internal_error')
     }
+    const path=req.routeOptions.url??''
+    const fields=path.endsWith('/claim')?['executor','capability','reviewSha']:
+      path.endsWith('/heartbeat')?['progress','externalRunId']:null
     return reply.code(result.status).type('application/problem+json').send({
       type: '/problems/' + result.code, title: result.code, status: result.status, code: result.code, detail: result.message, ...result.extra,
+      ...(result.code==='idempotency_key_required'&&{requiredHeaders:['Idempotency-Key']}),
+      ...(fields&&result.status===400&&{allowedFields:fields,bodyExample:{},
+        requiredHeaders:path.endsWith('/heartbeat')?['Idempotency-Key','X-Lease-Token']:['Idempotency-Key']}),
     })
   })
   app.get('/health/live', async () => ({ ok: true }))
@@ -77,6 +84,7 @@ export async function buildApp(options: { worker?: boolean; logger?: boolean } =
   })
   authRoutes(app)
   workspaceRoutes(app)
+  localRoomRoutes(app)
   agentRoutes(app)
   memoryRoutes(app)
   memoryAdminRoutes(app)

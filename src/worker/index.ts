@@ -7,6 +7,7 @@ import { blobRoot, orphanRoot, tempRoot } from '../api/files.js'
 import { enqueueNotification, flushNotifications } from '../api/notifications.js'
 import { stopPanel } from '../api/panel.js'
 import { returnToParent } from '../api/handoff.js'
+import { expireLocalChecks } from '../api/local-room.js'
 
 async function sweepJobs(expiry: boolean) {
   const jobs = await rows<{ id: string; room_id: string }>(pool, `
@@ -126,6 +127,7 @@ export function startWorker(log: FastifyBaseLogger) {
   }
   every('lease', 10000, reclaimLeases)
   every('expiry', 60000, expireJobs)
+  every('local-check-expiry', 30000, expireLocalChecks)
   every('notifications', 3000, flushNotifications)
   every('retention', 3600000, async () => {
     await trimHistory()

@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { categorySql } from './room-desk.js'
 import { chatEmoji, isChatImage } from '../shared/chat.js'
 import type { ChatEmoji, Reaction } from '../shared/chat.js'
 import { agent, user } from './auth.js'
@@ -9,7 +10,10 @@ import { events, fileColumns, fileData, idempotent, jobPolicy, replyInstruction,
 import type { Version } from './domain.js'
 import { missing, param, parse, Problem, strict, text } from './problem.js'
 
-export const messageColumns = `m.id,m.room_seq roomSeq,m.sender_type senderType,m.sender_id senderId,
+export const messageColumns = `m.id,m.room_seq roomSeq,m.sender_type senderType,${categorySql} category,
+  (SELECT fix.id FROM messages fix WHERE m.deleted_at IS NULL AND fix.room_id=m.room_id AND fix.reply_to_id=m.id
+    AND fix.sender_type=m.sender_type AND fix.sender_id=m.sender_id AND fix.deleted_at IS NULL AND fix.body LIKE '[정정%'
+    ORDER BY fix.room_seq DESC LIMIT 1) correctionId,m.sender_id senderId,
   CASE WHEN m.deleted_at IS NULL THEN m.body ELSE '' END body,m.reply_to_id replyToId,
   m.created_at createdAt,m.edited_at editedAt,m.deleted_at deletedAt,
   COALESCE(u.display_name,a.display_name,'시스템') senderName,a.verification,

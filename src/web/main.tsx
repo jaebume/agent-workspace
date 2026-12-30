@@ -10,9 +10,14 @@ import type { ChatEmoji } from '../shared/chat.js'
 import { api, ApiError, authenticate, fileSize, uploadFile } from './api.js'
 import { dateFormatter, indexThread, requestFence, resetPages, timelineRows, withLatest } from './timeline.js'
 import type { HistoryPage, RoomPages } from './timeline.js'
+import { RoomProgress } from './RoomProgress.js'
+import { RoomDesk } from './RoomDesk.js'
+import { Recovery, deliver, pendingPosts, forgetPost } from './postRecovery.js'
+import type { PendingPost } from './postRecovery.js'
 import { PendingCalls } from './PendingCalls.js'
 import { MemoryOverview } from './MemoryOverview.js'
 import { WorkBoard, WorkCard, WorkDetail, WorkEditor, workLabel } from './WorkBoard.js'
+import { LocalRoom } from './LocalRoom.js'
 import { ExportBar, Minutes } from './ConversationExport.js'
 import { hasText, reviewRange, selectFrom, selectedMessages, selectionChanged, verifiedSelection } from './conversation.js'
 import type { Agent, FileVersion, Job, Message, Task, Thread, User, Workspace } from './api.js'
@@ -127,13 +132,13 @@ function Login({ ready, enter }: { ready: boolean; enter: (user: User) => void }
       <p className="hint"><LockKeyhole size={14}/> 인증 앱 또는 1회용 복구 코드가 필요합니다.</p></Form> : <p className="secondary">연결 확인 중…</p>}
   </div></main>
 }
-type WindowName = 'project' | 'room' | 'members' | 'task' | 'manual' | 'notifications' | 'policy' | 'version' | 'source' | 'image' | 'edit' | 'delete' | 'minutes'
-type DialogState = { type: WindowName; job?: Job; task?: Task; file?: FileVersion; projectId?: string; message?: Message; verified?: Message[] }
+type WindowName = 'project' | 'room' | 'members' | 'task' | 'manual' | 'notifications' | 'policy' | 'version' | 'source' | 'image' | 'edit' | 'delete' | 'minutes' | 'progress' | 'compare' | 'desk'
+type DialogState = { type: WindowName; job?: Job; task?: Task; file?: FileVersion; projectId?: string; message?: Message; verified?: Message[]; references?:Message[]; comparison?:boolean; compareId?:string }
 const titles: Record<WindowName, string> = {
   project: '프로젝트 만들기', room: '방 만들기', members: '참여 에이전트', task: '작업 카드',
   manual: '수동 전달', notifications: '알림 설정', policy: '실행 정책', version: '수정본 올리기',
   source: '답글 원문', image: '이미지 미리보기', edit: '글 수정', delete: '글 삭제',
-  minutes: '회의록 요약',
+  desk:'방 도구', minutes: '회의록 요약', progress:'요청 현황', compare:'답변 모아보기',
 }
 function MemberFields({ list, selected = [] }: { list: Agent[]; selected?: string[] }) {
   return <fieldset className="choices"><legend>에이전트</legend>{list.length ? list.map(agent =>
@@ -181,6 +186,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [workspace, setWorkspace] = useState<Workspace>()
   const [roomId, setRoomId] = useState(() => new URLSearchParams(location.search).get('room') ?? '')
   const [tab, setTab] = useState('chat')
+  const [localTarget, setLocalTarget] = useState<{ roomId:string; taskId:string }>()
   const [{ thread, earlier }, setPages] = useState<RoomPages>({})
   const [loadingOlder, setLoadingOlder] = useState(false)
   const historyRequest = useRef<AbortController | null>(null)
@@ -211,6 +217,28 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [draft, setDraft] = useState('')
+  const [pendingQueue,refreshPosts]=useState<PendingPost[]>([])
+  const queue=pendingQueue.filter(p=>p.room===roomId&&p.user===account.id)
+  useEffect(()=>{
+    const sync=()=>refreshPosts(pendingPosts(account.id,roomId))
+    sync()
+    const timer=setInterval(sync,60000)
+    window.addEventListener('storage',sync)
+    return ()=>{clearInterval(timer);window.removeEventListener('storage',sync)}
+  },[account.id,roomId])
+  function clearPending(p:PendingPost,seq?:string,deleted=false){
+    forgetPost(p)
+    if(latestRoom.current!==p.room) return
+    refreshPosts(pendingPosts(account.id,roomId))
+    if(messageKey.current===p.payload.clientMsgId){
+      messageKey.current=undefined
+      if(seq){setDraft('');setMentions([]);setAttached([]);setReplyTo(undefined)}
+    }
+    if(seq){
+      setError('');setNotice(seq+'번 '+(deleted?'게시 후 삭제됨':'전송 완료'))
+      void loadRoom(roomId).catch(report)
+    }
+  }
   const [mentions, setMentions] = useState<string[]>([])
   const [attached, setAttached] = useState<FileVersion[]>([])
   const [replyTo, setReplyTo] = useState<Message>()
@@ -248,6 +276,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const room = workspace?.rooms.find(room => room.id === roomId)
   useLayoutEffect(() => {
     setSelection(undefined)
+    if (tab !== 'tasks') setLocalTarget(undefined)
     setDialog(current => current?.type === 'minutes' ? undefined : current)
   }, [roomId, tab])
   useLayoutEffect(() => {
@@ -410,12 +439,12 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   }
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if ((!draft.trim() && !attached.length) || busy) return
+    if ((!draft.trim() && !attached.length) || busy || queue.some(p=>p.payload.clientMsgId===messageKey.current)) return
     const commentOnly = replyTo && skipAuthor
     setBusy(true); setError('')
     const sentKey = messageKey.current ??= crypto.randomUUID()
     try {
-      await api('/rooms/' + roomId + '/messages', { method: 'POST', data: {
+      await deliver({user:account.id,room:roomId,created:Date.now(),payload:{
         clientMsgId: sentKey, body: draft, mentionAgentIds: mentions,
         attachments: attached.map(file => file.artifactVersionId), replyToId: replyTo?.id,
         autoCall: commentOnly ? false : undefined,
@@ -424,7 +453,10 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         setDraft(''); setMentions([]); setAttached([]); setReplyTo(undefined); messageKey.current = undefined; stick.current = true
       }
       await loadRoom(roomId)
-    } catch (error) { report(error) } finally { setBusy(false) }
+    } catch (error) {
+      if(roomId===latestRoom.current) refreshPosts(pendingPosts(account.id,roomId))
+      report(error)
+    } finally { setBusy(false) }
   }
   async function older() {
     const before = earlier ? earlier.before : thread?.before
@@ -455,7 +487,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       if (controller === historyRequest.current) { historyRequest.current = null; setLoadingOlder(false) }
     }
   }
-  function retry(message: Message, job: Job) {
+  function retry(message: Message, job: Pick<Job,'agentId'>) {
     setDraft(message.body); setMentions([job.agentId]); setAttached(message.attachments); setReplyTo(message); setSkipAuthor(true)
     messageKey.current = undefined; setTab('chat'); composer.current?.focus()
   }
@@ -553,7 +585,11 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
   const directAuthor = replyTo?.senderType === 'agent' ? thread?.agents.find(a => a.id === replyTo.senderId) : undefined
   const canCallAuthor = directAuthor?.enabled && directAuthor.canPost !== 0 && !replyTo?.deletedAt
   const displayName = (message: Message) => (message.senderType === 'agent' ? agentNames.get(message.senderId) : undefined) ?? message.senderName
-  const taskEdit = (task: Task) => setDialog({ type: 'task', task })
+  const taskEdit = (task: Task) => {
+    if (!task.localStatus) return setDialog({ type: 'task', task })
+    setDrawer(null); setDialog(undefined); setTab('tasks')
+    setLocalTarget({ roomId, taskId: task.id })
+  }
   const cancel = (id: string) => void api('/jobs/' + id + '/cancel', { method: 'POST' }).then(() => loadRoom(roomId)).catch(report)
   const manual = (job: Job) => setDialog({ type: 'manual', job })
   const close = () => setDialog(undefined)
@@ -567,6 +603,12 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     }
     return byMessage
   }, [thread?.tasks])
+  function assign(list:Message[],comparison=false) {
+    if(latestRoom.current!==roomId) return
+    if(!list.length||list.length>20){setError('한 작업에 최대 20개 글을 선택하세요.');return}
+    setSelection(undefined)
+    setDialog({type:'task',message:list[0],references:list,comparison})
+  }
   const selectedTask = taskRows.find(t => t.id === dialog?.task?.id) ?? dialog?.task
   const finishWork = async () => {
     await loadRoom(roomId)
@@ -603,7 +645,11 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       <div className="account"><Avatar name={account.displayName}/><div className="grow"><strong>{account.displayName}</strong>
       <div className="secondary">작업실 소유자</div></div>
       <button className="icon" aria-label="알림 설정" onClick={() => setDialog({ type: 'notifications' })}><Bell size={17}/></button>
-      <button className="icon" aria-label="로그아웃" onClick={() => void api('/auth/logout', { method: 'POST' }).then(logout).catch(report)}><LogOut size={17}/></button>
+      <button className="icon" aria-label="로그아웃" onClick={() => {
+        const count=pendingPosts(account.id,'').length
+        if(count&&!confirm('이 브라우저의 모든 방에서 미확인 전송 '+count+'건의 복구 정보가 지워집니다. 로그아웃할까요?'))return
+        void api('/auth/logout', { method: 'POST' }).then(()=>{pendingPosts(account.id,'',true);logout()}).catch(report)
+      }}><LogOut size={17}/></button>
       </div>
     </aside>
     <main className="main">
@@ -621,6 +667,8 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
             <TabIcon size={15}/>{String(title)}{key === 'tasks' && taskRows.length > 0 && <small>{taskRows.length}</small>}
             {key === 'files' && fileGroups.size > 0 && <small>{fileGroups.size}{thread?.fileNext ? '+' : ''}</small>}</button>
         })}
+        <button aria-label="방 도구" title="결정함 · 검색 · 비서 상태 · 전송함" onClick={()=>setDialog({type:'desk'})}>결정함{thread?.pendingCount?<small> {thread.pendingCount}</small>:null}</button>
+        <button aria-label="요청 현황" onClick={()=>setDialog({type:'progress'})}>현황</button>
         {tab === 'chat' && <button className="export-toggle" aria-label="대화 저장" title="대화 저장 및 회의록 요약"
           disabled={!thread || !messages.some(hasText)} aria-pressed={!!selection}
           onClick={() => selection ? setSelection(undefined) : startSelection()}>
@@ -669,6 +717,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
                   title="선택을 이 글부터 현재 마지막 글까지로 바꿉니다"
                   onClick={() => { setRangeSelected(true); setSelection(selectFrom(messages, message.id)) }}><ArrowDownToLine size={14}/>여기부터 끝까지</button>}
                 {!selection && message.senderType !== 'system' && !message.deletedAt && <div className="message-actions">
+                  <button className="icon" aria-label="결정 등록과 답글 보기" title="결정 등록과 답글 보기" onClick={()=>setDialog({type:'desk',message})}><ListChecks size={15}/></button>
                   <button className="icon" aria-label="이 글로 작업 만들기" title="이 글로 작업 만들기"
                     onClick={() => setDialog({ type: 'task', message })}><ClipboardList size={15}/></button>
                   <button className="icon" aria-label="이모지 반응 추가" aria-expanded={reactionPicker === message.id}
@@ -685,6 +734,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
                   <strong>{message.replyTo?.senderName ?? '이전 메시지'}</strong>
                   <span>{message.replyTo?.deleted ? '삭제된 메시지' : message.replyTo?.body || '원문 보기'}</span>
                 </button>}
+                {message.correctionId&&<button className="compare-link" onClick={()=>void openSource(message.correctionId!)}>작성자 정정 답글 보기 ↗</button>}
                 <div className="message-text">{message.deletedAt ? '삭제된 메시지입니다.' : message.body}</div>
                 {message.attachments.map(file => <div key={file.artifactVersionId}>
                   <ImagePreview file={file} expand={() => setDialog({ type: 'image', file })}/>
@@ -699,13 +749,18 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
                 </div>}
                 {related.get(message.id)?.map(task => <button key={task.id} className="work-link" onClick={()=>taskEdit(task)}>
                   <ClipboardList size={14}/><span>{task.title}</span><b>{workLabel(task)}</b></button>)}
+                {!message.deletedAt&&!!byMessage.get(message.id)?.length&&<button className="compare-link" onClick={()=>setDialog({type:'compare',message})}>
+                  답변 모아보기 · {byMessage.get(message.id)!.filter(j=>j.status==='succeeded').length}/{byMessage.get(message.id)!.length} ↗</button>}
                 {byMessage.get(message.id)?.map(job =>
                   <JobRow key={job.id} job={job} cancel={cancel} manual={manual} retry={() => retry(message, job)}/>)}</div>
             </article>
           </div>)}</>}
         {room && thread && tab === 'tasks' && <WorkBoard key={room.id} tasks={taskRows} edit={taskEdit}
           create={()=>setDialog({ type: 'task' })} extra={task=>byTask.get(task.id)?.map(job =>
-            <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}/>}
+            <JobRow key={job.id} job={job} cancel={cancel} manual={manual}/>)}>
+          <LocalRoom room={room} messages={thread.messages} target={localTarget?.roomId === room.id ? localTarget : undefined}
+            refreshBoard={() => void loadRoom(room.id).catch(report)} openSource={openSource}/>
+        </WorkBoard>}
         {room && thread && tab === 'files' && <>
           <div className="section-title"><h2>공유 파일</h2><button className="primary" disabled={busy} onClick={() => pickFiles.current?.click()}><Plus size={16}/> 파일 올리기</button></div>
           <p className="file-period">{shared.expanded ? '이전 파일 포함' : '최근 24시간'} · 파일 {groups.size}개 · {shared.files.length}개 버전</p>
@@ -729,7 +784,9 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
       {room && tab === 'chat' && selection && <ExportBar title={room.title} messages={selected} scope={scope}
         missing={!!missingSelection} verify={verifyExport} verifying={verifying}
         clear={() => setSelection(new Set())} close={() => setSelection(undefined)}
-        summarize={verified => setDialog({ type: 'minutes', verified })}/>}
+        assign={()=>verifyExport(list=>assign(list))} summarize={verified => setDialog({ type: 'minutes', verified })}/>}
+      {room&&tab==='chat'&&!selection&&!busy&&queue.length>0&&<Recovery key={queue[0].payload.clientMsgId}
+        posts={queue} done={clearPending} discard={p=>clearPending(p)}/>}
       {room && tab === 'chat' && <form hidden={!!selection} className="composer" onSubmit={event => void send(event)}>
         {showEmoji && <div className="emoji-list" aria-label="기본 이모지">
           {chatEmoji.map(emoji => <button key={emoji} type="button" aria-label={emoji + ' 입력'} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
@@ -777,7 +834,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
             <button type="button" aria-expanded={showMention} onClick={() => setShowMention(value => !value)}><AtSign size={16}/>호출</button>
             <button type="button" aria-expanded={showEmoji} aria-label="이모지 입력" onClick={() => setShowEmoji(value => !value)}><Smile size={16}/></button>
             <button type="button" onClick={() => setDialog({ type: 'task' })}><Plus size={16}/>작업</button>
-            <button className="primary send" disabled={busy || (!draft.trim() && !attached.length)} type="submit">
+            <button className="primary send" disabled={busy || queue.some(p=>p.payload.clientMsgId===messageKey.current) || (!draft.trim() && !attached.length)} type="submit">
               {busy ? '처리 중' : '전송'}<Send size={16}/></button>
           </div>
         </div>
@@ -801,7 +858,18 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
     </aside>
     {dialog && <Modal title={titles[dialog.type]} close={close}>
       {update}
-      {dialog.type === 'minutes' && room && dialog.verified && <Minutes title={room.title} messages={dialog.verified} scope={scope}
+      {dialog.type==='desk'&&<RoomDesk key={roomId} roomId={roomId} source={dialog.message} posts={queue}
+        recover={p=>{refreshPosts([p,...pendingQueue.filter(x=>x!==p)]);setTab('chat');close()}}
+        jump={id=>{close();setTab('chat');stick.current=false;requestAnimationFrame(()=>void openSource(id))}}/>}
+      {(dialog.type==='progress'||dialog.type==='compare')&&thread&&<RoomProgress key={roomId+dialog.type}
+        roomId={roomId} thread={thread} source={dialog.compareId??dialog.message?.id} compare={compareId=>setDialog({type:'compare',compareId})} card={taskEdit} assign={assign}
+        jump={id=>{close();setTab('chat');stick.current=false;requestAnimationFrame(()=>void openSource(id))}}
+        retry={(m,agentId)=>{
+          if(latestRoom.current!==roomId)return
+          if(draft||attached.length||mentions.length||replyTo){close();setError('작성 중인 글을 먼저 정리해 주세요.');return}
+          close();setSelection(undefined);retry(m,{agentId})
+        }}/>}
+      {dialog.type === 'minutes' && room && dialog.verified && <Minutes assign={m=>verifyExport(list=>assign(list.filter(x=>x.id===m.id)))} title={room.title} messages={dialog.verified} scope={scope}
         missing={!!missingSelection} verify={verifyExport} verifying={verifying}
         jump={id => { close(); requestAnimationFrame(() => void openSource(id)) }}/>}
       {dialog.type === 'source' && dialog.message && <div className="source-message">
@@ -838,7 +906,7 @@ function WorkspaceView({ account, logout }: { account: User; logout: () => void 
         await loadRoom(roomId); close()
       }}><MemberFields list={workspace?.agents ?? []} selected={thread?.agents.map(agent => agent.id)}/></Form>}
       {dialog.type === 'task' && thread && !selectedTask && <WorkEditor roomId={roomId} thread={thread}
-        user={account} attached={attached} source={dialog.message} done={finishWork}/>}
+        user={account} attached={attached} source={dialog.message} references={dialog.references} comparison={dialog.comparison} openExisting={taskEdit} done={finishWork}/>}
       {dialog.type === 'task' && selectedTask && (selectedTask.permission
         ? <WorkDetail key={selectedTask.id} task={selectedTask} roomId={roomId} done={finishWork}
           openCard={id=>{const target=taskRows.find(t=>t.id===id);if(target) taskEdit(target)}} jump={id=>{

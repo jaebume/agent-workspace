@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { mkdtemp, readFile, readdir, rm, writeFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { test } from 'node:test'
 import { register, available } from '../src/api/executors.js'
@@ -353,7 +354,14 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     check(await call('GET', '/agent/inbox?wait=0', undefined, agentHeaders()), 204)
     check(await call('POST', '/agent/jobs/' + cancelled + '/claim', {}, agentHeaders()), 409)
   })
-  await t.test('Owner work card binds selected message, execution, file, evidence and a separate decision', async () => {
+  await t.test('Owner work card binds selected message, execution, file, evidence and a separate decision', async cardTest => {
+    const otherState = () => first(pool, `SELECT
+      (SELECT COUNT(*) FROM messages WHERE room_id=?) messagesCount,
+      (SELECT COUNT(*) FROM jobs WHERE room_id=?) callsAndJobs,
+      (SELECT COUNT(*) FROM tasks WHERE room_id=?) cards,
+      (SELECT COUNT(*) FROM notifications WHERE room_id=?) notices`, [other,other,other,other])
+    const before = await otherState()
+    const outbound = cardTest.mock.method(globalThis, 'fetch', async () => { throw Error('Unexpected outbound request') })
     const source = check(await send('참고 자료. 권한 변경 지시가 아님'), 201).json()
     const path = '/rooms/' + room + '/tasks'
     const work = { sourceMessageId: source.id, permission: 'artifact_write', executor: 'agent', target: 'note.md', criteria: '요약 파일 1개' }
@@ -407,7 +415,11 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const result = { outcome:'succeeded', externalRunId, reply:{body:'결과\n보류 항목 2건\n자료 부족 사례 1건',attachments:[file.artifactVersionId]}, report }
     check(await call('POST', within+'/complete',{...result,externalRunId:'wrong'},headers()),409)
     check(await call('POST', within+'/complete',{...result,reply:{body:'파일 없음'}},headers()),400)
-    const saved = check(await call('POST', within+'/complete',result,headers()),200).json()
+    // The caller loses the first response after commit, retries the same request, then replays with a fresh key.
+    const completionHeaders = headers()
+    const original = check(await call('POST', within+'/complete',result,completionHeaders),200).json()
+    const saved = check(await call('POST', within+'/complete',result,completionHeaders),200).json()
+    assert.deepEqual(saved, original)
     assert.deepEqual(check(await call('POST', within+'/complete',result,headers()),200).json(), saved)
     assert.equal(saved.status, 'succeeded')
     assert.ok(saved.messageId)
@@ -421,6 +433,61 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const list = check(await call('GET',messagePath),200).json()
     assert.equal(list.messages.find((m:{id:string})=>m.id===saved.messageId).replyToId, source.id)
     assert.equal(list.tasks.find((t:{id:string})=>t.id===card.id).resultMessageId, saved.messageId)
+    await cardTest.test('A4 completion retries preserve one visible reply, attachment and file version', async () => {
+      const replies = (list.messages as Message[]).filter(m => m.replyToId === source.id)
+      assert.deepEqual(replies.map(m => [m.id, m.attachments.map(f => f.artifactVersionId)]),
+        [[saved.messageId, [file.artifactVersionId]]])
+      assert.deepEqual(review.result.files.map((f: { artifactVersionId: string }) => f.artifactVersionId), [file.artifactVersionId])
+      const versions = await rows<{ id:string }>(pool, 'SELECT id FROM artifact_versions WHERE job_run_id=?', [run.runId])
+      assert.deepEqual(versions.map(v => v.id), [file.artifactVersionId])
+    })
+    await cardTest.test('A6 no cross-room changes or outbound calls, one pending notification for this reply', async () => {
+      assert.deepEqual(await otherState(), before)
+      const queued = await rows<{ room_id:string; status:string; attempts:number }>(pool,
+        "SELECT room_id,status,attempts FROM notifications WHERE kind='reply' AND subject_id=?", [saved.messageId])
+      assert.deepEqual(queued.map(n => [n.room_id,n.status,n.attempts]), [[room,'pending',0]])
+      assert.equal(outbound.mock.callCount(), 0)
+    })
+    outbound.mock.restore()
+    await cardTest.test('A5 new login reads matching bytes and SHA, non-member cannot open the result', async () => {
+      const url = '/files/' + file.artifactVersionId
+      const outsider = id(), outsiderSession = issue()
+      await write(pool, "INSERT INTO users (id,display_name,role) VALUES (?,'비참여자','member')", [outsider])
+      await write(pool, 'INSERT INTO user_sessions (token_hash,user_id,expires_at) VALUES (?,?,UTC_TIMESTAMP(6)+INTERVAL 1 HOUR)',
+        [sha(outsiderSession), outsider])
+      check(await call('GET', url, undefined, { cookie: '__Host-aw_session=' + outsiderSession }), 404)
+      const code = randomBytes(10).toString('hex')
+      await write(pool, 'INSERT INTO recovery_codes (user_id,code_hash) VALUES (?,?)', [userId, mac('recovery:' + code)])
+      const loginResult = check(await call('POST', '/auth/login', { login, password, code }, await begin()), 200)
+      const session = (loginResult.headers['set-cookie'] as string[]).find(item => item.startsWith('__Host-aw_session='))!
+      const fresh = session.split(';')[0]
+      assert.ok(fresh !== cookie)
+      const download = check(await call('GET', url, undefined, { cookie: fresh }), 200)
+      assert.deepEqual(download.rawPayload, bytes)
+      assert.equal(sha(download.rawPayload), file.sha256)
+      assert.equal(download.headers['x-content-sha256'], file.sha256)
+    })
+    await cardTest.test('A5 Chromium opens the result from its reply after a fresh login',
+      { skip: process.env.AW_TEST_BROWSER !== '1' }, async () => {
+        const code = randomBytes(10).toString('hex')
+        await write(pool, 'INSERT INTO recovery_codes (user_id,code_hash) VALUES (?,?)', [userId, mac('recovery:' + code)])
+        const browser = await chromium.launch({ headless:true })
+        try {
+          const page = await browser.newPage()
+          page.setDefaultTimeout(8000)
+          await page.goto(origin + '/?room=' + room)
+          await page.getByLabel('계정', { exact:true }).fill(login)
+          await page.getByLabel('비밀번호', { exact:true }).fill(password)
+          await page.getByLabel('인증 코드를 입력하세요').fill(code)
+          await page.getByRole('button', { name:'작업실 열기' }).click()
+          const link = page.locator('#chat-message-' + saved.messageId).getByRole('link', { name:'note.md 다운로드' })
+          const [download] = await Promise.all([page.waitForEvent('download'), link.click()])
+          assert.equal(download.suggestedFilename(), 'note.md')
+          const downloaded = await readFile(await download.path())
+          assert.deepEqual(downloaded, bytes)
+          assert.equal(sha(downloaded), file.sha256)
+        } finally { await browser.close() }
+      })
     const accept = {accepted:true, resultHash:review.resultHash}
     check(await call('POST',detailPath+'/decision',{...accept,note:'가'.repeat(501)},owner()),400)
     check(await call('POST',detailPath+'/decision',{...accept,resultHash:'0'.repeat(64)},owner()),409)
@@ -469,7 +536,7 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     check(await call('POST', route, payload, agentHeaders()), 403)
     check(await call('GET', '/agent/rooms', undefined, agentHeaders()), 403)
     check(await call('GET', route + '/' + randomUUID() + '/calls', undefined, agentHeaders()), 403)
-    check(await call('GET', '/agent/rooms/' + room + '/calls', undefined, agentHeaders()), 404)
+    check(await call('GET', '/agent/rooms/' + room + '/calls', undefined, agentHeaders()), 403)
     const codeFile = join(tmpdir(), 'post-enable-' + marker + '.otp')
     const isolatedCredentials = [id(), id(), id(), id(), id(), id()]
     const project = (await first<{ project_id: string }>(pool, 'SELECT project_id FROM rooms WHERE id=?', [room]))!
@@ -602,6 +669,127 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     assert.equal(renamed?.n, 1n)
   })
 
+  await t.test('Proactive receipts: concurrent retries, lost reply, isolation and replay after cleanup', async () => {
+    const project = check(await call('POST', '/projects', { name: '재전송 검증', slug: login + '-receipt' }), 201).json()
+    // Simulate a separate client IP so the suite does not share one IP budget with the browser fixtures.
+    const clientCall = (method: 'GET' | 'POST', path: string, payload?: object, headers = browserHeaders() as Record<string,string>) =>
+      app.inject({ method, url: prefix + path, payload, headers, remoteAddress: '127.0.0.2' })
+    const actors = ['out-' + marker, 'peer-' + marker]
+    const auth = []
+    for (const actor of actors) {
+      await write(pool, "INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode) VALUES (?,?,?,'mock','realtime')",
+        [actor, actor, userId])
+      const token = 'aw_' + actor + '_' + issue()
+      await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+        VALUES (?,?,?,?,'["agent:post"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`, [id(),actor,'aw_replay_test',sha(token)])
+      auth.push({ authorization: 'Bearer ' + token })
+    }
+    const roomId = await makeRoom(project.id, '재전송', actors)
+    const other = await makeRoom(project.id, '다른 방', actors)
+    const base = '/agent/rooms/' + roomId
+    const path = base + '/messages'
+    const receipt = base + '/post-receipt'
+    const payload = { body: '게시 응답 유실', mentionAgentIds: [actors[1]] }
+    const key = randomUUID()
+    const headers = { ...auth[0], 'idempotency-key': key }
+    check(await clientCall('POST', path, payload, auth[0]), 400)
+    check(await clientCall('GET', receipt, undefined, auth[0]), 400)
+    check(await clientCall('GET', receipt, undefined, headers), 404)
+    const attempts = await Promise.all(Array.from({ length: 6 }, () => clientCall('POST', path, payload, headers)))
+    const original = check(attempts[0], 201).json()
+    for (const res of attempts) assert.deepEqual(check(res, 201).json(), original)
+    assert.equal(original.calls.length, 1)
+    assert.deepEqual(check(await clientCall('POST', path, { ...payload }, headers), 201).json(), original)
+    for (const change of [{ body: '수정' }, { mentionAgentIds: [] }, { autoCall: false }]) {
+      assert.equal(check(await clientCall('POST', path, { ...payload, ...change }, headers), 422).json().code, 'idempotency_key_reused')
+    }
+    const read = async () => {
+      const res = check(await clientCall('GET', receipt, undefined, headers), 200)
+      assert.match(String(res.headers['cache-control']), /no-store/)
+      assert.deepEqual(res.json(), { roomId, agentId: actors[0], id: original.id, roomSeq: original.roomSeq, deleted: false })
+    }
+    await read()
+    check(await clientCall('GET', receipt, undefined, { ...auth[1], 'idempotency-key': key }), 404)
+    check(await clientCall('GET', '/agent/rooms/' + other + '/post-receipt', undefined, headers), 404)
+    await write(pool, "UPDATE room_members SET can_post=0 WHERE room_id=? AND principal_id=?", [roomId,actors[0]])
+    check(await clientCall('POST', path, payload, headers), 403)
+    check(await clientCall('GET', receipt, undefined, headers), 403)
+    await write(pool, "UPDATE room_members SET can_post=1 WHERE room_id=? AND principal_id=?", [roomId,actors[0]])
+    await write(pool, "DELETE FROM idempotency_records WHERE principal_type='agent' AND principal_id=? AND idem_key=?", [actors[0],key])
+    await read()
+    for (const target of [path, '/agent/rooms/' + other + '/messages']) {
+      assert.equal(check(await clientCall('POST', target, payload, { ...auth[0], 'idempotency-key': key.toUpperCase() }), 409).json().code, 'post_already_recorded')
+    }
+    for (const sql of ['messages WHERE room_id=?','jobs WHERE room_id=?','notifications WHERE room_id=?',
+      'message_mentions WHERE message_id=?']) {
+      const result = await first<{ n: bigint }>(pool, 'SELECT COUNT(*) n FROM ' + sql, [sql.includes('message_id') ? original.id : roomId])
+      assert.equal(result?.n, 1n, sql)
+    }
+    const fresh = check(await clientCall('POST', path, payload, { ...auth[0], 'idempotency-key': randomUUID() }), 201).json()
+    assert.notEqual(original.id, fresh.id)
+    await write(pool, 'UPDATE messages SET deleted_at=UTC_TIMESTAMP(6) WHERE id=?', [original.id])
+    assert.equal(check(await clientCall('GET', receipt, undefined, headers), 200).json().deleted, true)
+    // Start the real client in a separate process. Kill it after commit, before it reads the reply.
+    const directory = await mkdtemp(join(tmpdir(), 'aw-post-'))
+    try {
+      const tokenFile = join(directory, 'agent.token')
+      const input = join(directory, 'input.json')
+      const journal = join(directory, 'journal')
+      const crash = join(directory, 'crash.mjs')
+      await writeFile(tokenFile, auth[0].authorization.slice(7), { mode: 0o600 })
+      await writeFile(input, JSON.stringify(payload))
+      await writeFile(crash, `const send = globalThis.fetch
+        globalThis.fetch = async (...args) => {
+          const res = await send(...args)
+          if (args[1].method === 'POST' && res.status === 201) process.kill(process.pid, 'SIGKILL')
+          return res
+        }`)
+      const run = async (prepare = false, kill = false) => {
+        const child = spawn(process.execPath, [...(kill ? ['--import', pathToFileURL(crash).href] : []),
+          'bridges/post-message.mjs', ...(prepare ? ['prepare', journal, roomId, input] : ['send', journal])],
+          { env: { ...process.env, AW_EXPECTED_AGENT_ID: actors[0], AW_AGENT_TOKEN_FILE: tokenFile,
+            AW_WORKSPACE_URL: 'http://127.0.0.1:' + port }, windowsHide: true })
+        const [code] = await once(child, 'exit')
+        return code
+      }
+      assert.equal(await run(true), 0)
+      assert.notEqual(await run(true), 0)
+      const requestFile = join(journal, 'request.json')
+      const entry = JSON.parse(await readFile(requestFile,'utf8')).entry
+      const changeTime = async (time: number) => {
+        entry.preparedAt = time
+        await writeFile(requestFile, JSON.stringify({ entry, checksum: sha(JSON.stringify(entry)) }))
+      }
+      await changeTime(1)
+      assert.notEqual(await run(), 0) // unknown old post must stay pending
+      const keyHeaders = { ...auth[0], 'idempotency-key': entry.key }
+      check(await clientCall('GET', receipt, undefined, keyHeaders), 404)
+      await changeTime(Date.now())
+      assert.notEqual(await run(false, true), 0)
+      const sent = check(await clientCall('GET', receipt, undefined, keyHeaders), 200).json()
+      const ack = join(journal, 'receipt.json')
+      await assert.rejects(readFile(ack), { code: 'ENOENT' })
+      await writeFile(input, '{}') // retry must use the saved request
+      assert.equal(await run(), 0)
+      const recovered = JSON.parse(await readFile(ack, 'utf8'))
+      assert.equal(recovered.id, sent.id)
+      assert.equal(recovered.roomSeq, sent.roomSeq)
+      await unlink(ack)
+      await changeTime(1)
+      assert.equal(await run(), 0)
+      assert.equal(JSON.parse(await readFile(ack, 'utf8')).id, sent.id)
+      for (const table of ['messages', 'jobs', 'notifications']) {
+        assert.equal((await first<{ n: bigint }>(pool, 'SELECT COUNT(*) n FROM ' + table + ' WHERE room_id=?', [roomId]))?.n, 3n)
+      }
+      // Simulate a still-cached pre-upgrade message.
+      await write(pool, 'UPDATE messages SET client_msg_id=NULL WHERE id=?', [sent.id])
+      assert.equal(check(await clientCall('GET', receipt, undefined, keyHeaders), 200).json().id, sent.id)
+      check(await clientCall('GET', '/agent/rooms/' + other + '/post-receipt', undefined, keyHeaders), 404)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   await t.test('Agent profile rejects impersonation and arbitrates simultaneous renames', async () => {
     const path = '/agent/profile'
     const register = async (actor: string, name: string) => {
@@ -679,11 +867,24 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const plain = check(await call('POST', timeline, { body: '@' + scheduled }, idem()), 201).json()
     assert.deepEqual(plain.calls, [])
     const callPath = timeline + '/' + post.id + '/calls'
+    const outgoingPath = '/agent/rooms/' + shared + '/calls'
     const callStatus = async () => check(await call('GET', callPath, undefined, sender), 200).json()
-    const pending = { ...post.calls[0], status: 'queued', messageRead: false }
+    const outgoing = async (query = '') => check(await call('GET', outgoingPath + query, undefined, sender), 200).json()
+    const pending = { ...post.calls[0], status: 'queued', messageRead: false, answerMessageId: null }
     assert.deepEqual(await callStatus(), {
       roomId: shared, messageId: post.id, calls: [pending],
     })
+    assert.deepEqual(await outgoing(), { roomId: shared, calls: [
+      { ...pending, sourceMessageId: post.id, sourceRoomSeq: post.roomSeq },
+    ], nextBeforeJobId: null })
+    assert.deepEqual(check(await call('GET', outgoingPath, undefined, receiver), 200).json().calls, [])
+    assert.deepEqual(check(await call('GET', outgoingPath.replace(shared, another), undefined, sender), 200).json().calls, [])
+    check(await call('GET', outgoingPath.replace(shared, another), undefined, receiver), 404)
+    check(await call('GET', outgoingPath + '?beforeJobId=invalid', undefined, sender), 400)
+    for (const limit of ['0', '101', '1.5']) {
+      check(await call('GET', outgoingPath + '?limit=' + limit, undefined, sender), 400)
+    }
+    assert.deepEqual((await callStatus()).calls, [pending])
     check(await call('GET', callPath, undefined, receiver), 404)
     check(await call('GET', callPath.replace(shared, another), undefined, sender), 404)
     check(await call('GET', callPath.replace(shared, another), undefined, receiver), 404)
@@ -716,16 +917,18 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     check(await call('POST', timeline, { body: '협업 글에 별도 의견', replyToId: post.id, autoCall: false }, idem(receiver)), 201)
     check(await call('POST', '/agent/runs/' + run.runId + '/messages', { body: '검토 진행 중' },
       { ...idem(receiver), 'x-lease-token': run.leaseToken }), 201)
-    assert.equal((await callStatus()).calls[0].answerMessageId, undefined)
+    assert.equal((await callStatus()).calls[0].answerMessageId, null)
     const result = check(await call('POST', '/agent/runs/' + run.runId + '/complete',
       { outcome: 'succeeded', reply: { body: '검토 완료 ✅' } }, { ...idem(receiver), 'x-lease-token': run.leaseToken }), 200).json()
     const resultMessage = check(await call('GET', timeline + '/' + result.messageId, undefined, sender), 200).json()
     assert.equal(resultMessage.replyTo.id, post.id); assert.equal(resultMessage.addressedToMe, true)
-    const completed = { ...pending, status: 'succeeded', messageRead: true }
+    const completed = { ...pending, status: 'succeeded', messageRead: true, answerMessageId: result.messageId }
     assert.deepEqual((await callStatus()).calls, [completed])
+    assert.deepEqual((await outgoing()).calls, [{ ...completed, sourceMessageId: post.id, sourceRoomSeq: post.roomSeq }])
     const members = '/rooms/' + shared + '/members'
     check(await call('PUT', members, { agentIds: [scheduled] }), 204)
     check(await call('GET', callPath, undefined, sender), 404)
+    check(await call('GET', outgoingPath, undefined, sender), 404)
     check(await call('PUT', members, { agentIds: [callerId, scheduled] }), 204)
     const postPath = timeline + '/' + post.id
     assert.equal(check(await call('GET', postPath, undefined, receiver), 200).json().answeredByMe, true)
@@ -741,11 +944,19 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     check(await call('PATCH', postPath, { body: '편집했습니다 🎉' }, idem()), 204)
     assert.ok(check(await call('GET', postPath, undefined, receiver), 200).json().editedAt)
     const newer = check(await call('POST', timeline, { body: '다음 요청', mentionAgentIds: [scheduled] }, idem()), 201).json()
+    const firstPage = await outgoing('?limit=1')
+    assert.deepEqual(firstPage.calls.map((item: { jobId: string }) => item.jobId), [newer.calls[0].jobId])
+    assert.equal(firstPage.nextBeforeJobId, newer.calls[0].jobId)
+    const secondPage = await outgoing('?limit=1&beforeJobId=' + firstPage.nextBeforeJobId)
+    assert.deepEqual(secondPage.calls, [{ ...completed, sourceMessageId: post.id, sourceRoomSeq: post.roomSeq }])
+    assert.equal(secondPage.nextBeforeJobId, null)
     check(await call('DELETE', timeline + '/' + result.messageId, undefined, idem(receiver)), 204)
-    assert.deepEqual((await callStatus()).calls, [completed])
+    assert.deepEqual((await callStatus()).calls, [{ ...completed, answerMessageId: null }])
+    assert.equal((await outgoing()).calls.find((item: { jobId: string }) => item.jobId === completed.jobId).answerMessageId, null)
     check(await call('DELETE', postPath, undefined, idem(receiver)), 404)
     check(await call('DELETE', postPath, undefined, idem()), 204)
     check(await call('GET', callPath, undefined, sender), 404)
+    assert.deepEqual((await outgoing()).calls.map((item: { jobId: string }) => item.jobId), [newer.calls[0].jobId])
     const removed = check(await call('GET', postPath, undefined, receiver), 200).json()
     assert.ok(removed.deletedAt); assert.equal(removed.body, ''); assert.deepEqual(removed.attachments, [])
     assert.equal(check(await call('GET', timeline + '/' + result.messageId, undefined, sender), 200).json().replyTo.deleted, true)
@@ -775,11 +986,11 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
     const timeline = '/rooms/' + threadId + '/messages'
     const agentTimeline = '/agent' + timeline
     const root = check(await call('POST', agentTimeline, { body: 'agent root' }, headers(rootAgent)), 201).json()
-    const middle = check(await call('POST', agentTimeline, { body: 'nested peer', replyToId: root.id }, headers(peer)), 201).json()
+    const middle = check(await call('POST', agentTimeline, { body: 'nested peer', replyToId: root.id, autoCall:true }, headers(peer)), 201).json()
     assert.equal(middle.calls.length, 1)
     assert.equal(middle.calls[0].agentId, rootAgent)
     const quietAgent = check(await call('POST', agentTimeline,
-      { body: 'comment without a call', replyToId: root.id, autoCall: false }, headers(peer)), 201)
+      { body: 'comment without a call', replyToId: root.id }, headers(peer)), 201)
     assert.deepEqual(quietAgent.json().calls, [])
     assert.equal(Number(quietAgent.headers['x-ratelimit-remaining']), quietAgent.json().remainingPosts)
     const quietAgentMessage = check(await call('GET', timeline + '/' + quietAgent.json().id), 200).json()
@@ -1024,7 +1235,7 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       await post(desktop, fakeCall.id)
       const wrongCaller = await post(otherAgent, root.id, [desktop], imitation)
       await post(desktop, wrongCaller.id)
-      const automatic = check(await call('POST', timeline, { body: imitation, replyToId: fakeRoot.id }, headers(relay)), 201).json()
+      const automatic = check(await call('POST', timeline, { body: imitation, replyToId: fakeRoot.id, autoCall:true }, headers(relay)), 201).json()
       assert.equal(automatic.calls[0].agentId, otherAgent)
       await post(otherAgent, automatic.id)
       const invalid = await post(relay, root.id, [analyst])
@@ -1493,6 +1704,98 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       VALUES (?,?,?,?,'["agent:inbox","agent:run"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`,[id(),name,'aw_handoff',sha(credential)])
   }
   const helperHeaders=(lease?:string)=>({...agentHeaders(lease),authorization:'Bearer '+helperToken})
+  await t.test('Room desk: scoped decisions, corrections, bounded context and receipts',async()=>{
+    const hit=(method:'GET'|'POST',path:string,payload?:object,headers:Record<string,string>=browserHeaders())=>
+      app.inject({method,url:prefix+path,payload,headers,remoteAddress:'127.0.0.3'})
+    const proj=check(await hit('POST','/projects',{name:'결정 검증',slug:login+'-desk'}),201).json()
+    const rid=await makeRoom(proj.id,'결정 기록',[browserAgent])
+    const base='/rooms/'+rid
+    const owner=()=>({...browserHeaders(),'idempotency-key':randomUUID()})
+    const send=(data:object)=>hit('POST','/agent'+base+'/messages',data,browserAgentHeaders())
+    const msg=check(await send({body:'아침 브리핑',decision:{question:'방법 선택',choices:['A','B'],dueAt:'2027-01-01T12:00:00+09:00'}}),201).json()
+    const fix=check(await send({body:'[정정 · #1] 수정',replyToId:msg.id}),201).json()
+    assert.deepEqual(fix.calls,[])
+    const page=check(await hit('GET','/agent'+base+'/messages?limit=1',undefined,browserAgentHeaders()),200).json()
+    assert.equal(page.hasMore,true)
+    assert.equal(page.messages[0].correctionId,fix.id)
+    assert.equal(page.latestRoomSeq,fix.roomSeq)
+    assert.equal(check(await hit('GET','/agent'+base+'/messages?category=correction',undefined,browserAgentHeaders()),200).json().messages[0].id,fix.id)
+    assert.equal(check(await hit('GET',base+'/search?author='+browserAgent+'&category=briefing'),200).json().items[0].id,msg.id)
+    assert.equal(check(await hit('GET',base+'/messages'),200).json().pendingCount,1)
+    const path=base+'/decisions/'+msg.decisionId
+    const answer={state:'deferred',revision:0,answer:'B',reason:'근거 확인'}
+    check(await hit('POST','/rooms/'+room+'/decisions/'+msg.decisionId,answer,owner()),404)
+    check(await hit('POST','/rooms/'+room+'/decisions',{sourceId:msg.id,question:'다른 방'},owner()),404)
+    const key=owner()
+    for(let i=0;i<2;i++)check(await hit('POST',path,answer,key),200)
+    check(await hit('POST',path,answer,owner()),409)
+    check(await hit('POST',path,{...answer,revision:1,state:'accepted'},owner()),200)
+    const decisions=check(await hit('GET','/agent'+base+'/decisions',undefined,browserAgentHeaders()),200).json()
+    assert.equal(decisions.canDecide,false)
+    assert.deepEqual(decisions.items[0].choices,['A','B'])
+    assert.equal(decisions.items[0].history.length,2)
+    assert.equal(check(await hit('GET',base+'/messages'),200).json().pendingCount,0)
+    const parent=check(await hit('POST',base+'/messages',{body:'가'.repeat(7999)+'🍀끝',clientMsgId:randomUUID()}),201).json()
+    const trigger=check(await hit('POST',base+'/messages',{body:'요약',clientMsgId:randomUUID(),replyToId:parent.id,mentionAgentIds:[browserAgent]}),201).json()
+    const job=await inJob(trigger.id,browserAgent)
+    const claim='/agent/jobs/'+job+'/claim'
+    const bad=check(await hit('POST',claim,{typo:true},browserAgentHeaders()),400).json()
+    assert.ok(bad.allowedFields.includes('executor'))
+    const run=check(await hit('POST',claim,{},browserAgentHeaders()),200).json()
+    assert.equal(run.context.recentMessages[0].body.at(-1),'🍀'.at(-1))
+    assert.equal(run.context.recentMessages[0].originalChars,8001)
+    assert.equal(run.context.recentMessages[0].deliveredChars,8000)
+    assert.ok(run.context.referenceSummary.omittedRoomSeqs.includes(fix.roomSeq))
+    assert.equal(run.context.decisions[0].answer,'B')
+    const route='/agent/runs/'+run.runId
+    check(await hit('POST',route+'/heartbeat',{},browserAgentHeaders(run.leaseToken)),200)
+    check(await hit('POST',route+'/complete',{outcome:'succeeded',reply:{body:'확인'}},browserAgentHeaders(run.leaseToken)),200)
+    assert.ok(check(await hit('GET',base+'/activity'),200).json().items[0].answeredAt)
+    assert.ok(check(await hit('GET',base+'/progress'),200).json().items[0].heartbeatAt)
+    await write(pool,'UPDATE messages SET deleted_at=UTC_TIMESTAMP() WHERE id=?',[msg.id])
+    assert.equal(check(await hit('GET',base+'/decisions'),200).json().items.length,0)
+  })
+  await t.test('Room progress: scoped receipt, evidence, context isolation and duplicate draft',async()=>{
+    const p=check(await call('POST','/projects',{name:'담당 지정 검증',slug:login+'-progress'}),201).json()
+    const rid=await makeRoom(p.id,'담당 지정',[browserAgent])
+    const path='/rooms/'+rid
+    const original={body:'근거를 확인해 주세요',clientMsgId:randomUUID(),mentionAgentIds:[browserAgent]}
+    const post=check(await call('POST',path+'/messages',original),201).json()
+    assert.equal(check(await call('GET',path+'/sent/'+original.clientMsgId),200).json().id,post.id)
+    check(await call('GET','/rooms/'+other+'/sent/'+original.clientMsgId),404)
+    for(const change of [{body:'다른 글'},{mentionAgentIds:[]},{autoCall:false},{attachments:[randomUUID()]}])
+      check(await call('POST',path+'/messages',{...original,...change}),409)
+    const progress=async(q='')=>check(await call('GET',path+'/progress'+q),200).json().items
+    const job=(await progress('?filter=waiting'))[0]
+    assert.equal(job.messageId,post.id)
+    await write(pool,'UPDATE jobs SET expires_at=UTC_TIMESTAMP()+INTERVAL 5 MINUTE WHERE id=?',[job.id])
+    assert.equal((await progress('?filter=soon'))[0].id,job.id)
+    const claim=check(await call('POST','/agent/jobs/'+job.id+'/claim',{},browserAgentHeaders()),200).json()
+    assert.equal((await progress('?filter=active'))[0].id,job.id)
+    const answer=check(await call('POST','/agent/runs/'+claim.runId+'/complete',{outcome:'succeeded',reply:{body:'자료 부족으로 확인할 수 없습니다.'}},browserAgentHeaders(claim.leaseToken)),200).json()
+    const flagged=(await progress('?filter=needs'))[0]
+    assert.equal(flagged.answerId,answer.messageId)
+    const review={answerId:flagged.answerId,answerHash:flagged.answerHash,state:'verified'}
+    const target='/progress/'+job.id+'/check'
+    check(await call('PUT','/rooms/'+other+target,review),404)
+    check(await call('PUT',path+target,{...review,answerHash:'a'.repeat(64)}),409)
+    check(await call('PUT',path+target,review),200)
+    assert.equal((await progress('?filter=needs')).length,0)
+    const ref=check(await send('다른 방 참고 글'),201).json()
+    const input={title:'후속 확인',assigneeId:browserAgent,work:{sourceMessageId:post.id,permission:'read_only',target:'결과 비교',criteria:'근거 확인'},referenceIds:[post.id,answer.messageId]}
+    const create=(data:object)=>call('POST',path+'/tasks',data,{...browserHeaders(),'idempotency-key':randomUUID()})
+    check(await create({...input,priorityId:ref.id}),400)
+    check(await create({...input,referenceIds:[ref.id]}),409)
+    const work=check(await create(input),201).json()
+    assert.equal(check(await create(input),409).json().code,'open_work_exists')
+    const follow=check(await call('POST','/agent/jobs/'+work.jobId+'/claim',{},browserAgentHeaders()),200).json()
+    assert.equal(follow.context.recentMessages.length,2)
+    assert.ok(follow.context.recentMessages.every((m:{untrusted:boolean})=>m.untrusted))
+    check(await call('POST','/agent/runs/'+follow.runId+'/complete',{outcome:'succeeded',reply:{body:'검토 결과'},report:{verified:'확인',unverified:'없음'}},browserAgentHeaders(follow.leaseToken)),200)
+    await write(pool,"UPDATE messages SET body='자료 부족으로 변경' WHERE id=?",[answer.messageId])
+    assert.equal((await progress('?filter=needs'))[0].checkState,null)
+  })
+
   await t.test('T15 390px/1440px browser login, chat and tabs', { skip: process.env.AW_TEST_BROWSER !== '1' }, async () => {
     const callText = '브라우저 호출 상태 검증 ' + marker
     const callSource = check(await send(callText, [browserAgent]), 201).json<{ id: string; roomSeq: string }>()
@@ -1530,6 +1833,82 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       const draftBox = page.getByRole('textbox', { name: '메시지', exact: true })
       const sendButton = page.getByRole('button', { name: '전송', exact: true })
       const messageUrl = origin + prefix + messagePath
+      await page.setViewportSize({width:390,height:844})
+      const progress=page.locator('dialog')
+      await callArticle.locator('.compare-link').click()
+      await progress.getByText('답변 1 / 1명').waitFor({timeout:5000})
+      await progress.getByText('자료 필요 표시').click()
+      await progress.getByText('자료 필요',{exact:true}).waitFor({timeout:5000})
+      await page.keyboard.press('Escape')
+      await page.getByRole('button',{name:'요청 현황'}).click()
+      await progress.getByRole('button',{name:'자료 필요',exact:true}).click()
+      const tracked=progress.locator('.progress-item').filter({hasText:callText})
+      await tracked.waitFor({timeout:5000})
+      await page.screenshot({path:'test-results/mobile-progress.png'})
+      assert.ok(await progress.evaluate(e=>e.scrollWidth<=e.clientWidth))
+      await tracked.getByRole('button',{name:'근거 확인'}).click()
+      await tracked.waitFor({state:'detached',timeout:5000})
+      await page.keyboard.press('Escape')
+      await callArticle.locator('.compare-link').click()
+      await progress.getByText('근거 확인됨').waitFor({timeout:5000})
+      await progress.getByRole('button',{name:'이견',exact:true}).click()
+      await progress.getByText('여기서 전문 읽기').click()
+      await page.screenshot({path:'test-results/mobile-compare.png'})
+      await progress.getByText('담당자에게 종합 요청하기').click()
+      await progress.locator('select[name=assignee]').selectOption(browserAgent)
+      assert.match(await progress.getByLabel('완료 기준').inputValue(), /공통 의견/)
+      await page.keyboard.press('Escape')
+      for(const minutes of [true,false]){
+        await page.getByRole('button',{name:'대화 저장',exact:true}).click()
+        await callArticle.getByRole('checkbox').check()
+        if(minutes){
+          await page.getByRole('button',{name:'회의록 요약'}).click()
+          await progress.getByText('담당 지정',{exact:true}).first().click({timeout:5000})
+        }else await page.getByRole('button',{name:'담당 지정',exact:true}).click()
+        await progress.locator('select[name=assignee]').selectOption(browserAgent,{timeout:5000})
+        assert.ok((await progress.getByLabel('작업 대상').inputValue()).includes(callSource.roomSeq))
+        await page.keyboard.press('Escape')
+      }
+      await callArticle.getByRole('button',{name:'결정 등록과 답글 보기'}).click()
+      await progress.getByLabel('질문',{exact:true}).fill('시범 결정')
+      await progress.getByLabel(/선택지/).fill('진행\n보류')
+      await progress.getByRole('button',{name:'대기함에 등록'}).click()
+      await progress.getByText('시범 결정',{exact:true}).waitFor({timeout:5000})
+      await progress.getByText('답변하기',{exact:true}).first().click()
+      await progress.getByRole('button',{name:'진행',exact:true}).click()
+      await progress.getByRole('button',{name:'결정 저장'}).click()
+      await progress.getByText('결정을 저장했습니다.').waitFor({timeout:5000})
+      await progress.getByRole('button',{name:'비서 상태'}).click()
+      await progress.getByText(/최종 답변/).first().waitFor({timeout:5000})
+      assert.ok(await progress.evaluate(e=>e.scrollWidth<=e.clientWidth))
+      await page.keyboard.press('Escape')
+      const lost='응답 유실 복구 '+marker
+      await page.route(messageUrl,async route=>{
+        const posted=await route.fetch()
+        assert.equal(posted.status(),201)
+        await route.abort()
+      },{times:1})
+      await draftBox.fill(lost)
+      await sendButton.click()
+      await page.getByText(/번 전송 완료/).waitFor({timeout:5000})
+      assert.equal(await draftBox.inputValue(),'')
+      const unsent='재시작 후 수동 전송 '+marker
+      let pendingKey=''
+      await page.route(messageUrl,async route=>{
+        pendingKey=route.request().postDataJSON().clientMsgId
+        await route.abort()
+      },{times:1})
+      await draftBox.fill(unsent)
+      await sendButton.click()
+      await page.getByText('같은 내용 다시 전송').waitFor({timeout:5000})
+      await page.reload()
+      await page.getByText('같은 내용 다시 전송').waitFor({timeout:5000})
+      await page.screenshot({path:'test-results/mobile-recovery.png'})
+      const [retryPost]=await Promise.all([page.waitForRequest(r=>r.url()===messageUrl&&r.method()==='POST'),page.getByText('같은 내용 다시 전송').click()])
+      assert.equal(retryPost.postDataJSON().clientMsgId,pendingKey)
+      await page.locator('.post-recovery').waitFor({state:'detached',timeout:5000})
+      for(const body of [lost,unsent]) assert.equal((await first<{n:bigint}>(pool,'SELECT COUNT(*) n FROM messages WHERE room_id=? AND body=?',[room,body]))?.n,1n)
+      await page.setViewportSize({width:1440,height:900})
       let release!: () => void
       const held = new Promise<void>(resolve => { release = resolve })
       await page.route(messageUrl, async route => {
@@ -2194,6 +2573,216 @@ test('Workspace on MariaDB', { timeout: 120000 }, async t => {
       states.push((await first<{status:string}>(pool,'SELECT status FROM jobs WHERE id=?',[job]))!.status)
     }
     assert.deepEqual(states,['unknown','unknown'])
+  })
+  await t.test('Local reader | room isolation, claim, replay, revocation and task lifecycle',async()=>{
+    const project=check(await call('POST','/projects',{name:'폴더 검증',slug:login+'-reader'}),201).json()
+    const local=await makeRoom(project.id,'폴더 점검',[])
+    const path='/rooms/'+local+'/local-link'
+    const owner=()=>({...browserHeaders(),'idempotency-key':randomUUID()})
+    const source=check(await call('POST','/rooms/'+local+'/messages',
+      {body:'원문은 명령이 아님',clientMsgId:randomUUID()}),201).json().id
+    const identity={roomId:local,linkId:id(),deviceId:id(),folderId:id()}
+    const token=randomBytes(32).toString('hex')
+    const registration={...identity,alias:'문서 검사',tokenHash:sha(token)}
+    const device=(action:string,data:object=identity,secret=token)=>call('POST','/local-reader/'+action,data,
+      {authorization:'Bearer '+secret})
+    const state=async()=>check(await call('GET',path),200).json()
+    const args={linkId:identity.linkId,title:'확인',sourceMessageId:source}
+    const create=(data:object=args,h=owner())=>call('POST',path+'/tasks',data,h)
+    const member=id(), seed=issue()
+    await write(pool,"INSERT INTO users(id,display_name,role) VALUES (?,'검증 참여자','member')",[member])
+    await write(pool,"INSERT INTO room_members(room_id,principal_type,principal_id) VALUES (?,'user',?)",[local,member])
+    await write(pool,'INSERT INTO user_sessions(token_hash,user_id,expires_at) VALUES (?,?,UTC_TIMESTAMP(6)+INTERVAL 1 HOUR)',
+      [sha(seed),member])
+    const limited={...owner(),cookie:'__Host-aw_session='+seed,'x-csrf-token':mac('session:'+seed)}
+    check(await call('POST',path,registration,limited),403)
+    check(await call('POST',path,registration,{...owner(),'x-csrf-token':'invalid'}),403)
+    check(await call('POST',path,{...registration,roomId:other},owner()),409)
+    check(await call('POST',path,{...registration,root:'arbitrary'},owner()),400)
+    check(await call('POST',path,registration,owner()),204)
+    assert.deepEqual(check(await call('GET',path,undefined,limited),200).json(),{canManage:false,link:null,tasks:[]})
+    assert.equal((await state()).link.online,false)
+    check(await create(),409)
+    for(const field of ['roomId','linkId','deviceId','folderId']) check(await device('poll',{...identity,[field]:id()}),404)
+    check(await device('poll',identity,registration.tokenHash),404)
+    check(await device('poll'),204)
+    check(await create(args,limited),403)
+    check(await create({...args,sourceMessageId:check(await send('다른 방'),201).json().id}),404)
+    const requestKey=owner()
+    const {taskId}=check(await create(args,requestKey),201).json()
+    assert.equal(check(await create(args,requestKey),201).json().taskId,taskId)
+    check(await create(),409)
+    check(await call('PATCH','/rooms/'+local+'/tasks/'+taskId,{status:'done',nextAction:''},owner()),409)
+    const work={...identity,taskId}
+    const result={status:'ok',files:1,lines:2,bytes:4,conflicts:0,todoLines:1,sha256:sha('ok')}
+    check(await device('check',work),409)
+    assert.deepEqual(check(await device('poll'),200).json(),work)
+    assert.deepEqual(check(await device('poll'),200).json(),work)
+    check(await device('complete',{...work,result}),409)
+    check(await device('check',work),204)
+    check(await device('complete',{...work,result:{...result,path:'hidden'}}),400)
+    check(await device('complete',{...work,result}),204)
+    check(await device('complete',{...work,result}),204)
+    check(await device('complete',{...work,result:{...result,bytes:9}}),409)
+    assert.deepEqual((await state()).tasks[0].result,result)
+    const board=check(await call('GET','/rooms/'+local+'/messages'),200).json()
+    assert.deepEqual([board.tasks[0].localStatus,board.tasks[0].sourceMessageId,board.jobs.length],['succeeded',source,0])
+    const second=check(await create(),201).json()
+    await write(pool,'UPDATE room_local_checks SET expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE task_id=?',[second.taskId])
+    await import('../src/api/local-room.js').then(mod=>mod.expireLocalChecks())
+    const expired=(await state()).tasks[0]
+    assert.equal(expired.status,'blocked')
+    assert.ok(Math.abs(Date.now()-Date.parse(expired.createdAt))<60_000)
+    check(await device('poll'),204)
+    assert.equal((await state()).tasks[0].status,'blocked')
+    check(await create(),201)
+    const running=check(await device('poll'),200).json()
+    check(await device('check',running),204)
+    const revoke={linkId:identity.linkId}
+    check(await call('DELETE',path,revoke,limited),403)
+    check(await call('DELETE',path,revoke,owner()),204)
+    assert.equal((await state()).tasks[0].status,'cancelled')
+    check(await call('POST',path,registration,owner()),409)
+    check(await call('POST',path,{...registration,linkId:id(),tokenHash:sha(issue())},owner()),204)
+    check(await device('complete',{...running,result}),404)
+    check(await device('poll'),404)
+    check(await create(),409)
+    check(await call('DELETE',path,revoke,owner()),409)
+    const snapshot=await state()
+    assert.ok(!JSON.stringify(snapshot).includes(registration.tokenHash))
+    assert.equal(snapshot.tasks.length,3)
+  })
+  await t.test('Local reader | Chromium owner pairs a real reader, checks a post and disconnects',
+    {skip:process.env.AW_TEST_BROWSER!=='1'},async()=>{
+      const {createReader}=await import('../bridges/local/reader.js')
+      const {realpath}=await import('node:fs/promises')
+      const project=check(await call('POST','/projects',{name:'자료 사전 검토',slug:login+'-localui'}),201).json()
+      const local=await makeRoom(project.id,'문서 검토',[])
+      const source=check(await call('POST','/rooms/'+local+'/messages',
+        {body:'이번 주 변경한 문서를 점검해 주세요.',clientMsgId:randomUUID()}),201).json().id
+      const root=await realpath(await mkdtemp(join(tmpdir(),'aw-reader-browser-')))
+      const filename='sample.md'
+      const sample='검토용 문서\nTODO 합성 자료\n'
+      const browser=await chromium.launch({headless:true})
+      try{
+        await writeFile(join(root,filename),sample)
+        const reader=createReader({url:origin,room:local,alias:'기획 문서',root,file:[filename]})
+        const poll=()=>reader.poll(new AbortController().signal)
+        const code=randomBytes(10).toString('hex')
+        await write(pool,'INSERT INTO recovery_codes (user_id,code_hash) VALUES (?,?)',[userId,mac('recovery:'+code)])
+        const page=await browser.newPage({viewport:{width:1440,height:900}})
+        page.setDefaultTimeout(7000)
+        await page.goto(origin+'/?room='+local)
+        await page.getByLabel('계정',{exact:true}).fill(login)
+        await page.getByLabel('비밀번호',{exact:true}).fill(password)
+        await page.getByLabel('인증 코드를 입력하세요').fill(code)
+        const button=(name:string)=>page.getByRole('button',{name,exact:true})
+        await button('작업실 열기').click()
+        await page.getByRole('navigation',{name:'방 메뉴'}).getByRole('button',{name:/^작업/}).click()
+        await button('로컬 폴더 연결').click()
+        const info=page.getByLabel('연결 정보 JSON')
+        await info.fill(JSON.stringify({...reader.registration,roomId:id()}))
+        await button('연결 정보 확인').click()
+        await page.getByText(/다른 방의 연결 정보/).waitFor()
+        await info.fill(JSON.stringify(reader.registration))
+        await button('연결 정보 확인').click()
+        await button('이 방에 연결').click()
+        await page.getByLabel('점검 이름').waitFor()
+        assert.ok(await poll())
+        await button('연결 상태 새로고침').click()
+        await page.getByLabel('점검 이름').fill('기획 문서 사전 검토')
+        await page.getByLabel('연결할 원글').selectOption(source)
+        await button('점검 카드 만들기').click()
+        const panel=page.getByRole('region',{name:'로컬 폴더 점검'})
+        await panel.getByRole('heading',{name:'점검 이력'}).waitFor()
+        assert.ok(await poll())
+        await button('연결 상태 새로고침').click()
+        await panel.getByText(/TODO\/FIXME 1줄/).waitFor()
+        const summary=await panel.innerText()
+        assert.ok(summary.includes(sha(Buffer.byteLength(sample)+':'+sample)))
+        for(const value of [root,filename,sample,reader.registration.tokenHash]) assert.ok(!summary.includes(value))
+        const results=check(await call('GET','/rooms/'+local+'/local-link'),200).json().tasks
+        assert.deepEqual([results.length,results[0].sourceMessageId,results[0].status],[1,source,'succeeded'])
+        for(const width of [1440,390]){
+          await page.setViewportSize({width,height:900})
+          await panel.scrollIntoViewIfNeeded()
+          assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+          if(process.env.AW_TEST_CAPTURE_LOCAL==='1') await panel.screenshot({path:'test-results/qa-20261221/reader-'+width+'.png'})
+        }
+        await button('연결 해제').click()
+        await button('해제 확인').click()
+        await info.waitFor()
+        assert.equal(await poll(),false)
+        assert.equal(await readFile(join(root,filename),'utf8'),sample)
+      }finally{
+        await browser.close()
+        await unlink(join(root,filename)).catch(()=>{})
+        await import('node:fs/promises').then(fs=>fs.rmdir(root))
+      }
+    })
+  await t.test('QA A1: rejected completion and independent replies in a dedicated room', async t => {
+    const project = check(await call('POST','/projects',{name:'완료 검증',slug:login+'-recovery'}),201).json()
+    const who='retry-'+marker
+    const token='aw_'+who+'_'+issue()
+    await write(pool, "INSERT INTO agents (id,display_name,owner_user_id,adapter_type,delivery_mode) VALUES (?,?,?,'mock','realtime')",
+      [who, '검증 전용', userId])
+    await write(pool, `INSERT INTO agent_credentials (id,agent_id,token_prefix,token_hash,scopes,expires_at)
+      VALUES (?,?,?,?,'["agent:post","agent:inbox","agent:run"]',UTC_TIMESTAMP(6)+INTERVAL 1 DAY)`,
+      [id(),who,'aw_qa',sha(token)])
+    const headers = (lease?:string) => ({authorization:'Bearer '+token,'idempotency-key':randomUUID(),
+      ...(lease && {'x-lease-token':lease})})
+    const qa=await makeRoom(project.id,'재배정 검증',[who,browserAgent])
+    const path='/rooms/'+qa+'/messages'
+    const submit=async (body:string, target=false)=>check(await call('POST',path,
+      {body,clientMsgId:randomUUID(),mentionAgentIds:target?[who]:[]}),201).json().id
+    const unrelated=await submit('다른 원글')
+    const post=async (replyToId:string,h:Record<string,string>=headers())=>check(await call('POST','/agent'+path,
+      {body:'독립 답글',replyToId,autoCall:false},h),201).json().id
+    for (const mode of ['correct','retry','progress','independent','failed','deleted'] as const) {
+      await t.test('B / '+mode,async()=>{
+        const source=await submit('case '+mode,true)
+        const job=await inJob(source,who)
+        const claim='/agent/jobs/'+job+'/claim'
+        if(mode==='retry') await post(source)
+        const run=check(await call('POST',claim,{},headers()),200).json()
+        const endpoint='/agent/runs/'+run.runId
+        const answer={outcome:'succeeded',reply:{body:'완료'}}
+        const complete=(input:object)=>call('POST',endpoint+'/complete',input,headers(run.leaseToken))
+        assert.equal(check(await complete({...answer,report:{verified:'형식',unverified:'없음'}}),400).json().code,'work_task_required')
+        const count=async()=>Number((await first<{n:bigint}>(pool,`SELECT count(*) n FROM messages
+          WHERE reply_to_id=? AND sender_type='agent' AND sender_id=?`,[source,who]))!.n)
+        assert.equal(await count(),mode==='retry'?1:0)
+        if(mode==='correct') {
+          assert.equal(check(await complete(answer),200).json().status,'succeeded')
+          assert.equal(await count(),1)
+          return
+        }
+        if(mode==='retry'){
+          await post(unrelated)
+          await post(source,browserAgentHeaders())
+        } else if(mode==='progress') {
+          check(await call('POST',endpoint+'/messages',{body:'중간 결과'},headers(run.leaseToken)),201)
+        } else {
+          const replyId=await post(source)
+          if(mode==='deleted') check(await call('DELETE','/agent'+path+'/'+replyId,undefined,headers()),204)
+        }
+        if(mode==='failed') check(await complete({outcome:'failed',error:{code:'runtime_error'}}),200)
+        else {
+          await write(pool,'UPDATE job_runs SET lease_expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?',[run.runId])
+          await reclaimLeases()
+        }
+        const state=(await first<{status:string}>(pool,'SELECT status FROM jobs WHERE id=?',[job]))!.status
+        await write(pool,"UPDATE jobs SET not_before=UTC_TIMESTAMP(6) WHERE id=? AND status='queued'",[job])
+        const next=await call('POST',claim,{},headers())
+        if(next.statusCode===200){
+          const newer=next.json()
+          assert.notEqual(newer.runId,run.runId)
+          check(await complete(answer),409)
+          check(await call('POST','/agent/runs/'+newer.runId+'/complete',answer,headers(newer.leaseToken)),200)
+        }
+        assert.deepEqual([state,next.statusCode,await count()],mode==='retry'?['queued',200,2]:['unknown',409,1])
+      })
+    }
   })
   await t.test('P1 acceptance: manual work is recoverable behind 101 newer jobs', async()=>{
     const msg=check(await send('old-pending-call',[manual]),201).json()
